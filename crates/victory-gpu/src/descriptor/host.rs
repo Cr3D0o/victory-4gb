@@ -2662,6 +2662,46 @@ impl HostHeap {
         }
     }
 
+    /// Makes null the title slots that view any host texture in `raws` as a
+    /// texture (`VICTORY_EVICT_HEAP_UAV=1`, and low-memory release): each
+    /// such slot lets go of the resource it kept, and is made again when a
+    /// draw or the title's next write asks for it (`mirror`). Returns how
+    /// many slots were unmade.
+    pub(crate) fn unmake_textures(&self, raws: &std::collections::HashSet<usize>) -> usize {
+        use windows::core::Interface;
+        let mut gone = 0;
+        for index in 0..self.count {
+            let Some(key) = self.made.get(index) else { continue };
+            if key == 0 {
+                continue;
+            }
+            let texture_view = match view_at(key as u32, (key >> 32) as u32) {
+                Some(View::Shader(resource, _)) | Some(View::Unordered(resource, _, _)) if resource != 0 => {
+                    crate::resource::buffer_bytes(resource as crate::object::This).is_none()
+                }
+                _ => false,
+            };
+            if !texture_view {
+                continue;
+            }
+            let held = self.kept.get(index as usize).is_some_and(|slot| {
+                slot.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|resource| raws.contains(&(resource.as_raw() as usize)))
+            });
+            if !held {
+                continue;
+            }
+            let _made = self.made.lock(index);
+            if self.made.get(index) == Some(key) {
+                self.unmake(index);
+                gone += 1;
+            }
+        }
+        gone
+    }
+
     /// Title slot `index` is a table's ([`HostHeap::tabled`]). `read`: a
     /// draw read it through the table and brought what it views up to
     /// date, so the slot leaves the queue of textures picked by index; the
@@ -4573,6 +4613,9 @@ fn make_twinned(
                     at,
                 )
             };
+            // A heap slot views the title texture for unordered access
+            // (`VICTORY_EVICT_HEAP_UAV=1` may give it up until a list writes it).
+            crate::resource::note_heap_uav(resource);
             Some(Some(texture.clone()))
         }
         View::Sampler(words) => {

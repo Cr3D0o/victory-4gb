@@ -60,7 +60,20 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    /// Its whole BLAKE3, kept whether or not the container's bytes still are.
+    full_hash: [u8; 32],
+    /// The container's length in bytes, kept when it is on disk.
+    size: usize,
+    container: Mutex<Vec<u8>>,
+    /// Where the container is kept on disk, with `VICTORY_SPILL_SHADERS=1`.
+    #[cfg(windows)]
+    spilled: OnceLock<[u8; 32]>,
+    /// Where the pipeline book keeps it (`known`).
+    #[cfg(windows)]
+    names: OnceLock<[bool; 2]>,
+    /// Whether it is a stage of the ray-tracing structure builder.
+    #[cfg(windows)]
+    builder: OnceLock<bool>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -106,26 +119,160 @@ pub(crate) fn kept() -> [u64; 7] {
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
-        .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
-        .or_insert_with(|| {
-            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            Arc::new(Shader {
-                stage,
-                hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
-                #[cfg(windows)]
-                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
-                #[cfg(windows)]
-                skin: crate::ambient::skin(bytes),
-                #[cfg(windows)]
-                translated: OnceLock::new(),
-            })
+    let (shader, created) = {
+        let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = shaders.get_or_insert_with(HashMap::new);
+        match map.get(full.as_bytes()) {
+            Some(shader) => (shader.clone(), false),
+            None => {
+                KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                let shader = Arc::new(Shader {
+                    stage,
+                    hash: full.to_hex()[..16].to_owned(),
+                    full_hash: *full.as_bytes(),
+                    size: bytes.len(),
+                    container: Mutex::new(bytes.to_vec()),
+                    #[cfg(windows)]
+                    spilled: OnceLock::new(),
+                    #[cfg(windows)]
+                    names: OnceLock::new(),
+                    #[cfg(windows)]
+                    builder: OnceLock::new(),
+                    #[cfg(windows)]
+                    ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                    #[cfg(windows)]
+                    skin: crate::ambient::skin(bytes),
+                    #[cfg(windows)]
+                    translated: OnceLock::new(),
+                });
+                map.insert(*full.as_bytes(), shader.clone());
+                (shader, true)
+            }
+        }
+    };
+    // Written outside the lock every pipeline creation takes.
+    #[cfg(windows)]
+    if created {
+        spill(&shader, full.as_bytes());
+    }
+    #[cfg(not(windows))]
+    let _ = created;
+    shader
+}
+
+/// Folder for shader containers kept on disk until translated
+/// (`VICTORY_SPILL_SHADERS=1`): the title passes tens of thousands of
+/// distinct containers and draws with a few hundred, and holding them all
+/// took about 700 MB of an 8 GB Mac (#135).
+#[cfg(windows)]
+static SPILL_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// The file a container with BLAKE3 `full` is kept in.
+#[cfg(windows)]
+fn spill_path(dir: &std::path::Path, full: &[u8; 32]) -> std::path::PathBuf {
+    let hex = blake3::Hash::from(*full).to_hex();
+    dir.join(&hex[..2]).join(format!("{hex}.bin"))
+}
+
+/// Moves `shader`'s container to disk if spilling is on: written under a
+/// temporary name and renamed, so a file found there is whole; one already
+/// there from an earlier run is kept.
+#[cfg(windows)]
+fn spill(shader: &Shader, full: &[u8; 32]) {
+    if let Some(dir) = SPILL_DIR.get() {
+        spill_to(dir, shader, full);
+    }
+}
+
+/// [`spill`] into `dir`.
+#[cfg(windows)]
+fn spill_to(dir: &std::path::Path, shader: &Shader, full: &[u8; 32]) {
+    use std::io::Read;
+
+    let mut container = shader.container.lock().unwrap_or_else(|e| e.into_inner());
+    // A pipeline worker can translate this shader as soon as it is
+    // interned. Its translation may already have released these bytes.
+    if container.is_empty() {
+        return;
+    }
+    let path = spill_path(dir, full);
+    // An older run may have published an empty spill. Read a byte rather
+    // than asking Wine's mount manager for file metadata.
+    let there = std::fs::File::open(&path).is_ok_and(|mut f| f.read_exact(&mut [0]).is_ok());
+    if !there {
+        let Some(shard) = path.parent() else { return };
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let ok = std::fs::create_dir_all(shard).is_ok()
+            && std::fs::write(&tmp, &*container).is_ok()
+            && std::fs::rename(&tmp, &path).is_ok();
+        if !ok {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+    }
+    // Translation takes the same lock, so it always sees the original
+    // container or a file it can reload.
+    let _ = shader.spilled.set(*full);
+    let _ = KEPT[1].fetch_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |kept| Some(kept.saturating_sub(container.len() as u64)),
+    );
+    *container = Vec::new();
+}
+
+impl Shader {
+    /// Its whole BLAKE3.
+    #[cfg(windows)]
+    pub(crate) fn full_hash(&self) -> [u8; 32] {
+        self.full_hash
+    }
+
+    /// The container's bytes, read back from disk if they were spilled.
+    #[cfg(any(windows, test))]
+    pub(crate) fn container_bytes(&self) -> Vec<u8> {
+        let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
+        if !container.is_empty() {
+            return container.clone();
+        }
+        drop(container);
+        #[cfg(windows)]
+        if let (Some(full), Some(dir)) = (self.spilled.get(), SPILL_DIR.get()) {
+            return std::fs::read(spill_path(dir, full)).unwrap_or_default();
+        }
+        Vec::new()
+    }
+
+    /// Whether its code names the compute shader at `NAMES[which]`, worked
+    /// out once from the container (read back from disk when spilled).
+    #[cfg(windows)]
+    pub(crate) fn named(&self, which: usize) -> bool {
+        const NAMES: [&[u8]; 2] = [b"CS_RaytracingResolve", b"CS_ScreenProbes_ActivateRays"];
+        let names = self.names.get_or_init(|| {
+            let bytes = self.container_bytes();
+            [0, 1].map(|i| bytes.windows(NAMES[i].len()).any(|w| w == NAMES[i]))
+        });
+        names[which]
+    }
+
+    /// Whether it is a stage of the ray-tracing structure builder.
+    #[cfg(windows)]
+    fn is_builder(&self) -> bool {
+        use victory_shader::{Container, FourCC};
+        *self.builder.get_or_init(|| {
+            if self.stage != "compute" {
+                return false;
+            }
+            let bytes = self.container_bytes();
+            let Ok(c) = Container::parse(&bytes) else {
+                return false;
+            };
+            c.part(FourCC::DXIL)
+                .and_then(|part| victory_shader::native_programs(part.data).ok())
+                .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
         })
-        .clone()
+    }
 }
 
 /// A translated shader and the console resources its code reads.
@@ -153,18 +300,33 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container);
-                // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-                // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                let done = {
+                    // The lock is held while translating: a spill waits for it
+                    // or finds the container already released.
+                    let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
+                    if container.is_empty()
+                        && let (Some(full), Some(dir)) = (self.spilled.get(), SPILL_DIR.get())
+                    {
+                        *container = std::fs::read(spill_path(dir, full)).unwrap_or_default();
                     }
-                }
+                    let done = translate(&container);
+                    // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
+                    // translated (`.dxil`), by the hash crash reports name it with
+                    if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
+                        let dir = std::path::PathBuf::from(dir);
+                        let _ = std::fs::create_dir_all(&dir);
+                        let stem = format!("{}.{}", self.hash, self.stage);
+                        let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &container[..]);
+                        if let Ok(t) = &done {
+                            let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                        }
+                    }
+                    // A spilled container is let go again once translated.
+                    if self.spilled.get().is_some() {
+                        *container = Vec::new();
+                    }
+                    done
+                };
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -195,7 +357,8 @@ impl Shader {
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
-        let c = Container::parse(&self.container).ok()?;
+        let bytes = self.container_bytes();
+        let c = Container::parse(&bytes).ok()?;
         let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
         victory_shader::native_programs(part.data).ok()
     }
@@ -285,17 +448,8 @@ static BUILDER: Mutex<Builder> = Mutex::new(Builder {
 /// Whether `shaders` are a pipeline of the structure builder.
 #[cfg(windows)]
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {
-    use victory_shader::{Container, FourCC};
     let [shader] = shaders else { return false };
-    if shader.stage != "compute" {
-        return false;
-    }
-    let Ok(c) = Container::parse(&shader.container) else {
-        return false;
-    };
-    c.part(FourCC::DXIL)
-        .and_then(|part| victory_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
+    shader.is_builder()
 }
 
 /// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store
@@ -449,7 +603,7 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.size, hash = %shader.hash, "first bind");
     }
 }
 
@@ -577,12 +731,14 @@ fn hand_out(
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    // Asked before `make::early` may start a worker on these shaders: a
+    // spilled container is read back from disk while no translation holds it.
+    #[cfg(windows)]
+    let builder = of_builder(&shaders);
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
     make::early(&host);
-    #[cfg(windows)]
-    let builder = of_builder(&shaders);
     #[cfg(windows)]
     if builder {
         // Another stage: the group is looked at again at its next dispatch.
@@ -791,6 +947,13 @@ pub(crate) fn library_removal_note() -> String {
 /// early, in `dir` (a folder of the cache) across runs.
 #[cfg(windows)]
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
+    if std::env::var_os("VICTORY_SPILL_SHADERS").is_some_and(|v| v != "0") {
+        let spill = dir.with_file_name("shader-containers");
+        if std::fs::create_dir_all(&spill).is_ok() {
+            tracing::info!(dir = %spill.display(), "shader containers kept on disk until translated");
+            let _ = SPILL_DIR.set(spill);
+        }
+    }
     library::use_pipeline_cache(dir);
 }
 
@@ -819,8 +982,37 @@ mod tests {
         pipeline(p)
             .shaders
             .iter()
-            .map(|s| (s.stage, s.container.clone()))
+            .map(|s| (s.stage, s.container_bytes()))
             .collect()
+    }
+
+    /// A spilled container leaves memory, is on disk whole, and one already
+    /// there is kept rather than written again.
+    #[cfg(windows)]
+    #[test]
+    fn spilled_containers_round_trip_through_their_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes: Vec<u8> = (0..5000u32).map(|i| (i * 31) as u8).collect();
+        let full = *blake3::hash(&bytes).as_bytes();
+        for _ in 0..2 {
+            let s = Shader {
+                stage: "pixel",
+                hash: blake3::Hash::from(full).to_hex()[..16].to_owned(),
+                full_hash: full,
+                size: bytes.len(),
+                container: Mutex::new(bytes.clone()),
+                spilled: OnceLock::new(),
+                names: OnceLock::new(),
+                builder: OnceLock::new(),
+                ambient: None,
+                skin: false,
+                translated: OnceLock::new(),
+            };
+            spill_to(dir.path(), &s, &full);
+            assert!(s.container.lock().unwrap().is_empty(), "left memory");
+            assert_eq!(s.spilled.get(), Some(&full));
+            assert_eq!(std::fs::read(spill_path(dir.path(), &full)).unwrap(), bytes);
+        }
     }
 
     #[test]

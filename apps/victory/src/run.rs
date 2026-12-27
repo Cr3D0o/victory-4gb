@@ -64,6 +64,24 @@ pub fn run(
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
+    // Rosetta cannot resume AVX masked stores (and a few other vector stores)
+    // after a fault, so under Wine on Apple silicon they are rewritten as plain
+    // stores before any title thread runs. `VICTORY_PATCH_MASKED` is `all`, a
+    // comma list of hex RVAs, or `none`; unset patches none.
+    #[cfg(windows)]
+    if execute {
+        let requested = std::env::var("VICTORY_PATCH_MASKED").ok();
+        let wanted = victory_loader::masked::wanted_from(requested.as_deref());
+        if wanted.all || !wanted.rvas.is_empty() {
+            let patched = victory_loader::masked::patch(
+                image.base() as u64,
+                image.info(),
+                &original,
+                &wanted,
+            );
+            println!("masked stores  {patched} patched into plain stores");
+        }
+    }
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -208,6 +226,10 @@ pub fn run(
         return Ok(());
     }
     victory_loader::report_crashes();
+    // VICTORY_QUIT_FILE: once that file exists, the title's audio streams
+    // are closed and the process exits (the Elvora launcher ends runs with it).
+    #[cfg(windows)]
+    victory_hle::modules::audio::quit::start();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]

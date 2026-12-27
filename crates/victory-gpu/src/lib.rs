@@ -81,6 +81,8 @@ mod shadow;
 mod tiles;
 pub mod signature;
 mod switch;
+#[cfg(windows)]
+mod swap;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
 #[cfg(windows)]
@@ -99,6 +101,8 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use watch::{fault_tracking, rosetta};
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

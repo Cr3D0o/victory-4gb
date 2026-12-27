@@ -1204,6 +1204,10 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// A heap slot views it for unordered access (`note_heap_uav`).
+    heap_uav: std::sync::atomic::AtomicBool,
+    /// A list moved it to a write state (`note_state`).
+    gpu_written: std::sync::atomic::AtomicBool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -2232,6 +2236,269 @@ impl BudgetSweep {
 /// Every caller uses it at once, within the title's call.
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
+///
+/// Where the card's memory is the computer's own (unified: Apple silicon
+/// under D3DMetal, integrated GPUs), host textures are given up while less
+/// than [`RAM_LOW`] of the computer's memory is free, until [`RAM_FREE`]
+/// would be. Ported from VIctory-macOS (#135, #454).
+#[cfg(windows)]
+const RAM_LOW: f64 = 0.10;
+#[cfg(windows)]
+const RAM_FREE: f64 = 0.15;
+#[cfg(windows)]
+const RAM_MARK_MOST: f64 = 0.5;
+/// Past the mark, none used within this many frames goes (VIctory-macOS's
+/// `SOON_FRAMES`): those are the frames' own textures, made again at once
+/// (on a 16 GB Mac, 53 % of the textures given up were made again within
+/// ten frames, and the picture flickered).
+#[cfg(windows)]
+const RAM_SOON_FRAMES: u64 = 10;
+
+/// The shares of the computer's memory that [`ram_excess`] works to: below
+/// `low` free it gives up, until `free` would be.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RamMarks {
+    low: f64,
+    free: f64,
+}
+
+/// The marks for the values of `VICTORY_RAM_LOW` and `VICTORY_RAM_FREE`,
+/// each a share of the computer's memory from 0 to [`RAM_MARK_MOST`]. A
+/// value that is not one is left out. `free` without a value of its own
+/// keeps its default distance above `low`, and is never under `low`.
+#[cfg(windows)]
+fn ram_marks_from(low: Option<&str>, free: Option<&str>) -> RamMarks {
+    let share = |value: Option<&str>| {
+        value
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| (0.0..=RAM_MARK_MOST).contains(v))
+    };
+    let low = share(low).unwrap_or(RAM_LOW);
+    let free = share(free)
+        .unwrap_or((low + (RAM_FREE - RAM_LOW)).min(RAM_MARK_MOST))
+        .max(low);
+    RamMarks { low, free }
+}
+
+/// [`RAM_LOW`] and [`RAM_FREE`], or what `VICTORY_RAM_LOW` and
+/// `VICTORY_RAM_FREE` put in their place, read once and logged when they
+/// differ.
+#[cfg(windows)]
+fn ram_marks() -> RamMarks {
+    static MARKS: std::sync::OnceLock<RamMarks> = std::sync::OnceLock::new();
+    *MARKS.get_or_init(|| {
+        let var = |name: &str| std::env::var(name).ok();
+        let marks = ram_marks_from(
+            var("VICTORY_RAM_LOW").as_deref(),
+            var("VICTORY_RAM_FREE").as_deref(),
+        );
+        if marks != ram_marks_from(None, None) {
+            tracing::info!(
+                low = marks.low,
+                free = marks.free,
+                "host textures are given up below `low` of the computer's memory free, until `free` is"
+            );
+        }
+        marks
+    })
+}
+
+/// With `available` of `total` bytes free: what to give up so that
+/// `marks.free` of the memory is, once less than `marks.low` is.
+#[cfg(windows)]
+fn ram_excess(available: u64, total: u64, marks: RamMarks) -> u64 {
+    let total = total as f64;
+    if (available as f64) < marks.low * total {
+        ((marks.free * total) as u64).saturating_sub(available)
+    } else {
+        0
+    }
+}
+
+/// [`unified`]'s rule: the architecture says so, or both segments' budgets
+/// are one.
+#[cfg(windows)]
+fn one_memory(uma: bool, local: u64, other: u64) -> bool {
+    uma || (local > 0 && local == other)
+}
+
+/// Whether the host card's memory is the computer's own, logged once: its
+/// architecture's UMA, or its local and non-local segments offering one
+/// and the same budget (D3DMetal reports no UMA on Apple silicon, and both
+/// segments as the same budget on an 8 GB Mac).
+#[cfg(windows)]
+fn unified() -> bool {
+    static UNIFIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&unified) = UNIFIED.get() {
+        return unified;
+    }
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FEATURE_ARCHITECTURE, D3D12_FEATURE_DATA_ARCHITECTURE};
+    // Not decided until the adapter answers.
+    let (Some(host), Some([local, _, other, _])) = (crate::host::host(), crate::host::host().and_then(|h| h.video_memory()))
+    else {
+        return false;
+    };
+    let mut a = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+    // SAFETY: the query writes its own structure of the given size.
+    let uma = unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_ARCHITECTURE,
+            (&raw mut a).cast(),
+            size_of_val(&a) as u32,
+        )
+    }
+    .is_ok()
+        && a.UMA.as_bool();
+    let unified = *UNIFIED.get_or_init(|| one_memory(uma, local, other));
+    tracing::info!(
+        unified,
+        uma,
+        local_mb = local >> 20,
+        non_local_mb = other >> 20,
+        "host card memory unified with the computer's: host textures also kept under its free memory"
+    );
+    unified
+}
+
+/// The bytes [`let_go_idle`] gives up for the computer's free memory
+/// ([`RAM_LOW`]): none unless the card's memory is unified.
+#[cfg(windows)]
+fn ram_over() -> u64 {
+    if !unified() {
+        return 0;
+    }
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data, its length set as the call asks.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a valid out pointer.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return 0;
+    }
+    ram_excess(m.ullAvailPhys, m.ullTotalPhys, ram_marks())
+}
+
+/// The bytes of free RAM short now ([`ram_over`]), for the swap balloon's
+/// background thread, which checks while the title submits no frames.
+#[cfg(windows)]
+pub(crate) fn ram_excess_now() -> u64 {
+    ram_over()
+}
+
+/// `VICTORY_EVICT_HEAP_UAV=1`: textures viewed for unordered access in
+/// shader-visible heaps may be given up until a shader writes through a
+/// heap (#135: ~1.5 GB on an 8 GB Mac, where none did); their null slots
+/// are made again when a draw or the title's next write asks for them.
+#[cfg(windows)]
+fn evict_heap_uav() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EVICT_HEAP_UAV").is_some_and(|v| v != "0"))
+}
+
+/// Gives up host copies of textures a heap slot views for unordered access
+/// that no list moved to a write state ([`HostTexture::note_state`]), that
+/// nothing wrote on the host and that nothing used for [`RAM_SOON_FRAMES`]
+/// frames. All heap slots holding any of them (texture views of any kind)
+/// are made null in one pass over the heaps first, and each host copy is let
+/// go once no slot, list or view holds it: a slot is made again when a draw
+/// or the texture pass asks for it. What a shader writes through a heap slot
+/// picked by a computed index is not seen here; a write through a table's
+/// or root view is, and keeps the texture.
+#[cfg(windows)]
+fn heap_uav_pass() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static EVICTED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+    static PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let all = textures();
+    let mut candidates: Vec<(u64, usize, usize)> = Vec::new();
+    for &at in all.iter() {
+        // SAFETY: as in `let_go_idle`.
+        let r = unsafe { &*(at as *const Resource) };
+        if r.desc.dimension == BUFFER {
+            continue;
+        }
+        let used = r.host.used.load(Relaxed);
+        if used == 0
+            || !crate::host::long_ago(used, 0, RAM_SOON_FRAMES)
+            || crate::texture::host_wrote(at)
+        {
+            continue;
+        }
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, _)) = made.as_ref() else { continue };
+        if !host.is_heap_uav() || host.is_gpu_written() {
+            continue;
+        }
+        let raw = {
+            use windows::core::Interface;
+            host.texture.as_raw() as usize
+        };
+        candidates.push((used & 0xffff_ffff, at, raw));
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    candidates.sort_unstable();
+    // One pass over the heaps for all candidates: the registry lock is held
+    // throughout, so every `at` stays valid.
+    let raws: std::collections::HashSet<usize> = candidates.iter().map(|&(_, _, raw)| raw).collect();
+    let slots = crate::descriptor::evict_textures(&raws) as u64;
+    let (mut went, mut bytes) = (0u64, 0u64);
+    let mut detached = Vec::new();
+    let mut uploads = Vec::new();
+    for &(_, at, raw) in &candidates {
+        // SAFETY: the registry lock is held, as in `let_go_idle`.
+        let r = unsafe { &*(at as *const Resource) };
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let idle = made.as_ref().is_some_and(|(host, _)| {
+            use windows::core::Interface;
+            std::sync::Arc::strong_count(host) == 1
+                && crate::host::references(&host.texture) == 1
+                && host.is_heap_uav()
+                && !host.is_gpu_written()
+                && host.texture.as_raw() as usize == raw
+                && crate::host::long_ago(r.host.used.load(Relaxed), 0, RAM_SOON_FRAMES)
+                && !crate::texture::host_wrote(at)
+        });
+        if idle {
+            if let Some(upload) = crate::texture::take_staging(at as This) {
+                uploads.push(upload);
+            }
+            r.host.wanted.store(u32::MAX, Relaxed);
+            if let Some((host, _)) = made.take() {
+                r.host.gone.store(true, Relaxed);
+                went += 1;
+                bytes += host.bytes;
+                detached.push(host);
+            }
+        }
+    }
+    drop(all);
+    drop(uploads);
+    if went != 0 {
+        EVICTED[0].fetch_add(went, Relaxed);
+        EVICTED[1].fetch_add(bytes, Relaxed);
+        EVICTED[2].fetch_add(slots, Relaxed);
+        crate::host::retire_batch(detached);
+    }
+    // A census: whenever something went, else now and then while there are
+    // candidates, to show whether the pass can do anything at all.
+    let n = PASSES.fetch_add(1, Relaxed) + 1;
+    if went != 0 || slots != 0 || n == 1 || n.is_multiple_of(60) {
+        tracing::info!(
+            candidates = candidates.len(),
+            slots_made_null = slots,
+            copies_given_up = went,
+            mib = bytes >> 20,
+            total_copies = EVICTED[0].load(Relaxed),
+            total_mib = EVICTED[1].load(Relaxed) >> 20,
+            "heap textures viewed for unordered access (VICTORY_EVICT_HEAP_UAV=1)"
+        );
+    }
+}
+
+/// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2255,15 +2522,25 @@ pub(crate) fn let_go_idle() {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
-    let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
-            crate::host::vram_keep(budget, used)
+    // Unified memory low on the computer's own: `ram` bytes of host copies
+    // to give up, least recently used first ([`ram_over`]).
+    let ram = ram_over();
+    let (idle_ms, most) = if ram > 0 {
+        (0, ram)
+    } else {
+        match memory {
+            Some([budget, used, ..]) if keep => {
+                let used = used.saturating_sub(crate::pool::texture_room())
+                    + crate::shadow::card_room_kept()
+                    + targets_room_kept();
+                crate::host::vram_keep(budget, used)
+            }
+            _ => (crate::host::vram_idle_ms(memory), u64::MAX),
         }
-        _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    // None used within this many frames goes: ten under low memory (as in
+    // VIctory-macOS's `choose`), four for the idle sweep.
+    let frames = if ram > 0 { RAM_SOON_FRAMES } else { IDLE_FRAMES };
     // Keep the DXGI pressure sweep and explicit KEEP policies unchanged.
     // Only shorten the long retention time in the regular rotating scan.
     static BUDGET_SWEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2287,11 +2564,39 @@ pub(crate) fn let_go_idle() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, frames) {
                 by_age.push((used & 0xffff_ffff, at));
             }
         }
         by_age.sort_unstable();
+    }
+    if ram > 0 && !by_age.is_empty() {
+        // Heap slots holding a candidate's host copy let go of it first: a
+        // slot's view is made null, and made again when a draw or the
+        // texture pass asks for it. One pass over the heaps for all of them.
+        use windows::core::Interface;
+        let mut raws = std::collections::HashSet::new();
+        for &(_, at) in &by_age {
+            // SAFETY: the registry lock is held.
+            let r = unsafe { &*(at as *const Resource) };
+            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((host, _)) = made.as_ref()
+                && std::sync::Arc::strong_count(host) == 1
+                && crate::host::references(&host.texture) > 1
+            {
+                raws.insert(host.texture.as_raw() as usize);
+            }
+        }
+        if !raws.is_empty() {
+            let n = crate::descriptor::evict_textures(&raws);
+            if n != 0 {
+                tracing::info!(
+                    textures = raws.len(),
+                    slots = n,
+                    "low system memory: heap slots made null to give their host textures up"
+                );
+            }
+        }
     }
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
@@ -2321,14 +2626,14 @@ pub(crate) fn let_go_idle() {
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
         let age = if extra.active() { 5_000 } else { idle_ms };
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, age, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, age, frames) || crate::texture::host_wrote(at) {
             continue;
         }
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 let used = r.host.used.load(Relaxed);
-                crate::host::long_ago(used, age, IDLE_FRAMES)
+                crate::host::long_ago(used, age, frames)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
                     // Only charge an extra retirement, after the same age and
@@ -2392,6 +2697,29 @@ pub(crate) fn let_go_idle() {
                 first.unwrap_or(0)
             )
         });
+    }
+    if ram > 0 {
+        tracing::info!(
+            over_mib = ram >> 20,
+            released = went,
+            released_mib = bytes >> 20,
+            "low system memory on unified memory: host copies of textures the title fills given up, least recently used first"
+        );
+    }
+    // And textures a heap slot views for unordered access, with
+    // `VICTORY_EVICT_HEAP_UAV=1`, while the computer's memory is low.
+    if ram > 0 && evict_heap_uav() {
+        heap_uav_pass();
+    }
+    // Cold CPU memory of this process goes to the computer's swap file
+    // (`VICTORY_SWAP_OUT=1`), so the freed RAM stays for the card's resources.
+    // The first sweep that finds RAM low starts the `swap-out` thread; the
+    // thread then reads the shortfall itself every half second (also while the
+    // title submits no frames) and keeps passes going while RAM is low. With
+    // `VICTORY_TEXTURE_SWEEP=0` this sweep does not run and the thread is not
+    // started.
+    if ram > 0 {
+        crate::swap::page_out(ram);
     }
 }
 
@@ -2571,6 +2899,30 @@ impl HostTexture {
         self.flags
     }
 
+    /// A heap slot views it for unordered access.
+    pub(crate) fn note_heap_uav(&self) {
+        self.heap_uav.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether a heap slot views it for unordered access.
+    pub(crate) fn is_heap_uav(&self) -> bool {
+        self.heap_uav.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A list moves it to `state` (a host state): a write state marks it
+    /// written by the GPU, never to be given up.
+    pub(crate) fn note_state(&self, state: u32) {
+        const RENDER_TARGET_UNORDERED_DEPTH_WRITE: u32 = 0x4 | 0x8 | 0x10;
+        if state & RENDER_TARGET_UNORDERED_DEPTH_WRITE != 0 {
+            self.gpu_written.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Whether a list has moved it to a GPU write state.
+    pub(crate) fn is_gpu_written(&self) -> bool {
+        self.gpu_written.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
@@ -2591,6 +2943,8 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            heap_uav: Default::default(),
+            gpu_written: Default::default(),
         }
     }
 
@@ -2617,6 +2971,8 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            heap_uav: Default::default(),
+            gpu_written: Default::default(),
         }
     }
 }
@@ -2678,6 +3034,15 @@ pub(crate) fn is_resource(this: This) -> bool {
     let mut table = [0; size_of::<usize>()];
     crate::host::read_into(this.cast(), &mut table)
         && usize::from_ne_bytes(table) == RESOURCE_FUNCTIONS.0.as_ptr() as usize
+}
+
+/// Marks the host copy of title texture `this` as viewed for unordered
+/// access by a heap slot (`VICTORY_EVICT_HEAP_UAV`).
+#[cfg(windows)]
+pub(crate) fn note_heap_uav(this: This) {
+    if let Some(copy) = host_copy(this) {
+        copy.note_heap_uav();
+    }
 }
 
 /// A title texture's host copy, shared, for a list to hold.

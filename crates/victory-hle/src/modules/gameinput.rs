@@ -1246,40 +1246,148 @@ mod host {
     /// time), with or without focus. A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
+    ///
+    /// `VICTORY_KEYS_FILE=<path>`: one key name per line, as above. Each
+    /// complete line is pressed for 0.2 s once its newline has arrived, so
+    /// the Elvora launcher can press Enter on the account picker after the
+    /// title asks for its user (`VICTORY_KEYS_FILE` is set by its launch plan).
     fn scripted() -> Vec<u8> {
+        const PRESS: Duration = Duration::from_millis(200);
+        const FILE_POLL: Duration = Duration::from_millis(100);
+
+        #[derive(Default)]
+        struct FileKeys {
+            offset: usize,
+            consumed: Vec<u8>,
+            pending: VecDeque<u8>,
+            looked: Duration,
+            held: Option<(Duration, u8)>,
+        }
+
+        impl FileKeys {
+            fn poll(&mut self, path: &std::path::Path, now: Duration) {
+                if now.saturating_sub(self.looked) < FILE_POLL {
+                    return;
+                }
+                self.looked = now;
+                // Plain reads only: Wine's size queries can wait on the mount manager and
+                // stop the input poll (the local VIctory-macOS checkout found the same).
+                let Ok(bytes) = read_plain(path) else { return };
+                if bytes.len() < self.offset || bytes[..self.offset] != self.consumed[..] {
+                    self.offset = 0;
+                    self.consumed.clear();
+                }
+                let mut start = self.offset;
+                if start == 0 && bytes.starts_with(b"\xEF\xBB\xBF") {
+                    start = 3;
+                }
+                let rest = &bytes[start..];
+                let mut lines = Vec::new();
+                let mut line_start = 0;
+                let mut used = 0;
+                for (i, &b) in rest.iter().enumerate() {
+                    if b == b'\n' {
+                        lines.push(&rest[line_start..i]);
+                        used = i + 1;
+                        line_start = i + 1;
+                    }
+                }
+                self.consumed
+                    .extend_from_slice(&bytes[self.offset..start + used]);
+                self.offset = start + used;
+                for line in lines {
+                    let name = String::from_utf8_lossy(line);
+                    tracing::info!(key = %name, "a key was asked for (VICTORY_KEYS_FILE)");
+                    if let Some(vk) = key_named(name.trim()) {
+                        self.pending.push_back(vk);
+                    }
+                }
+            }
+
+            fn take_held(&mut self, now: Duration) -> Option<u8> {
+                if let Some((since, vk)) = self.held {
+                    let age = now.saturating_sub(since);
+                    if age < PRESS {
+                        return Some(vk);
+                    }
+                    if age < PRESS * 3 {
+                        return None;
+                    }
+                    self.held = None;
+                }
+                let vk = self.pending.pop_front()?;
+                self.held = Some((now, vk));
+                Some(vk)
+            }
+        }
+
+        fn read_plain(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+            use std::io::Read;
+            let mut file = std::fs::File::open(path)?;
+            let mut bytes = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match file.read(&mut chunk) {
+                    Ok(0) => return Ok(bytes),
+                    Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        fn key_named(name: &str) -> Option<u8> {
+            Some(match name {
+                "Enter" => 0x0D,
+                "Esc" => 0x1B,
+                "Tab" => 0x09,
+                "Back" => 0x08,
+                "Up" => 0x26,
+                "Down" => 0x28,
+                "Left" => 0x25,
+                "Right" => 0x27,
+                k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
+                    k.as_bytes()[0].to_ascii_uppercase()
+                }
+                _ => return None,
+            })
+        }
+
         static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
             let keys = list.split(',').filter_map(|entry| {
                 let (at, key) = entry.split_once(':')?;
-                let vk = match key.trim() {
-                    "Enter" => 0x0D,
-                    "Esc" => 0x1B,
-                    "Tab" => 0x09,
-                    "Back" => 0x08,
-                    "Up" => 0x26,
-                    "Down" => 0x28,
-                    "Left" => 0x25,
-                    "Right" => 0x27,
-                    k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
-                        k.as_bytes()[0].to_ascii_uppercase()
-                    }
-                    _ => return None,
-                };
+                let vk = key_named(key.trim())?;
                 let time = |t: &str| Duration::try_from_secs_f64(t.trim().parse().ok()?).ok();
                 let (from, to) = match at.split_once('-') {
                     Some((from, to)) => (time(from)?, time(to)?),
-                    None => (time(at)?, time(at)? + Duration::from_millis(200)),
+                    None => (time(at)?, time(at)? + PRESS),
                 };
                 Some((from, to, vk))
             });
             (Instant::now(), keys.collect())
         });
+        static FILE: LazyLock<Option<std::ffi::OsString>> =
+            LazyLock::new(|| std::env::var_os("VICTORY_KEYS_FILE"));
+        static KEYS_FILE: LazyLock<Mutex<FileKeys>> =
+            LazyLock::new(|| Mutex::new(FileKeys::default()));
         let (start, keys) = &*SCRIPT;
         let now = start.elapsed();
-        keys.iter()
+        let mut down: Vec<u8> = keys
+            .iter()
             .filter(|&&(from, to, _)| (from..to).contains(&now))
             .map(|&(_, _, vk)| vk)
-            .collect()
+            .collect();
+        if let Some(file) = FILE.as_ref() {
+            let mut asked = lock(&KEYS_FILE);
+            asked.poll(std::path::Path::new(file), now);
+            if let Some(vk) = asked.take_held(now)
+                && !down.contains(&vk)
+            {
+                down.push(vk);
+            }
+        }
+        down
     }
 
     /// The foreground window is one of ours (the title's or our fallback).

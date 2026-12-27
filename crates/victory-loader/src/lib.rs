@@ -27,6 +27,7 @@ mod crash;
 pub mod engine;
 #[cfg(windows)]
 pub mod frame_rate;
+pub mod masked;
 pub mod patched;
 pub mod prepare;
 pub(crate) mod publish;

@@ -30,6 +30,47 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
 use std::sync::{Condvar, Mutex, RwLock};
 
+/// Whether title writes may fault into a tracker: the guards here and the
+/// write watch of the runtime's pools (`victory_hle`'s `XMemVirtualAlloc`,
+/// which Wine emulates with page protection). Rosetta on macOS cannot resume
+/// some stores after such a fault (VIctory-macOS issue #1), so under Rosetta
+/// tracking stays off unless `VICTORY_FAULT_TRACKING=1` asks for it. Without
+/// tracking, copies take their memory whole every time. `0` turns tracking
+/// off anywhere. Tests keep it on: their stores do not cross pages.
+pub fn fault_tracking() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        match std::env::var("VICTORY_FAULT_TRACKING").ok().as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => cfg!(test) || !rosetta(),
+        }
+    });
+    *ON
+}
+
+/// Whether x86-64 code here runs under Rosetta: Wine on macOS, whose
+/// x86-64 Wine only runs that way on the Apple silicon Macs D3DMetal needs.
+pub fn rosetta() -> bool {
+    use std::ffi::{CStr, c_char};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    type HostVersion = unsafe extern "C" fn(*mut *const c_char, *mut *const c_char);
+    // SAFETY: ntdll is always loaded and both names end with a NUL. Wine's
+    // `wine_get_host_version` (cdecl, two out pointers) sets them to static
+    // strings: the host's `uname` system name and release.
+    unsafe {
+        let Some(f) = GetProcAddress(
+            GetModuleHandleA(c"ntdll.dll".as_ptr().cast()),
+            c"wine_get_host_version".as_ptr().cast(),
+        ) else {
+            return false;
+        };
+        let f: HostVersion = std::mem::transmute(f);
+        let (mut sysname, mut release) = (std::ptr::null(), std::ptr::null());
+        f(&mut sysname, &mut release);
+        !sysname.is_null() && CStr::from_ptr(sysname) == c"Darwin"
+    }
+}
+
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
 /// big buffers cost more than the copies they saved.
@@ -108,7 +149,7 @@ pub(crate) struct Tracked {
 /// `views` is true. Other process memory is not tracked.
 pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     let end = start.checked_add(len)?;
-    if len == 0 || writes(start, end, views).is_none() {
+    if len == 0 || !fault_tracking() || writes(start, end, views).is_none() {
         return None;
     }
     Some(Tracked {
@@ -546,7 +587,9 @@ fn ask_early(every: std::time::Duration) {
                 continue;
             }
             asked += 1;
-            let _ = writes(piece * EARLY_PIECE * PAGE, (piece + 1) * EARLY_PIECE * PAGE, false);
+            if fault_tracking() {
+                let _ = writes(piece * EARLY_PIECE * PAGE, (piece + 1) * EARLY_PIECE * PAGE, false);
+            }
         }
         EARLY[0].fetch_add(asked, Relaxed);
         EARLY[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -839,6 +882,9 @@ impl Tracked {
     pub(crate) fn take(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
         let (from, to) = (from.max(self.start), to.min(self.end));
         if from >= to {
+            return Vec::new();
+        }
+        if !fault_tracking() {
             return Vec::new();
         }
         let Some((_, pages)) = writes(from, to, true) else {

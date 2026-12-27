@@ -161,6 +161,24 @@ fn mirror(handle: u64) {
     }
 }
 
+/// Makes null the heap slots that view any host texture in `raws` as a
+/// texture (`VICTORY_EVICT_HEAP_UAV=1`, and low-memory release): the slots
+/// let go of the textures they kept, and are made again when a draw or the
+/// title's next write asks for them. Returns how many slots were unmade.
+#[cfg(windows)]
+pub(crate) fn evict_textures(raws: &std::collections::HashSet<usize>) -> usize {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut gone = 0;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(Some(host)) = heap.host.get() {
+            gone += host.unmake_textures(raws);
+        }
+    }
+    gone
+}
+
 /// Whether [`sync_heaps`] is done (`VICTORY_HEAP_SYNC=0`: not).
 #[cfg(windows)]
 fn sync_on() -> bool {

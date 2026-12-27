@@ -51,9 +51,14 @@ pub(crate) struct Pending {
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
+    let which = match name {
+        b"CS_RaytracingResolve" => 0,
+        b"CS_ScreenProbes_ActivateRays" => 1,
+        _ => return false,
+    };
     shaders
         .iter()
-        .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+        .any(|s| s.stage == "compute" && s.named(which))
 }
 
 /// Shader hashes whose pipelines are left out in every build

@@ -138,6 +138,52 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// Host RAM and swap in MiB: (RAM used, RAM total, swap used, swap total).
+///
+/// RAM is physical memory less what is available. Swap comes from the page-file
+/// fields of `GlobalMemoryStatusEx`, as Wine on macOS fills them: physical RAM
+/// plus swap as the total, free RAM plus free swap as what is available, so the
+/// difference is the Mac's swap file as `sysctl vm.swapusage` gives it (within
+/// a few MiB, the two reads not being taken at the same instant). This engine
+/// runs the title under Wine on macOS; on a native Windows PC those fields are
+/// the commit limit instead, and there swap is reported as zero.
+pub(crate) fn host_memory_mib() -> (u64, u64, u64, u64) {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return (0, 0, 0, 0);
+    }
+    let ram_total = m.ullTotalPhys;
+    let ram_used = ram_total.saturating_sub(m.ullAvailPhys);
+    let (swap_total, swap_used) = if m.ullTotalPageFile > ram_total {
+        let total = m.ullTotalPageFile - ram_total;
+        let free = m.ullAvailPageFile.saturating_sub(m.ullAvailPhys).min(total);
+        (total, total - free)
+    } else {
+        (0, 0)
+    };
+    (ram_used >> 20, ram_total >> 20, swap_used >> 20, swap_total >> 20)
+}
+
+/// The window top line's memory words, from MiB figures: `RAM 7.2/8.0 GB · swap 4.5/7.0 GB`.
+/// Swap is left out when its total is zero.
+fn memory_words(ram_used: u64, ram_total: u64, swap_used: u64, swap_total: u64) -> String {
+    let gb = |mib: u64| mib as f64 / 1024.0;
+    if swap_total == 0 {
+        return format!("RAM {:.1}/{:.1} GB", gb(ram_used), gb(ram_total));
+    }
+    format!(
+        "RAM {:.1}/{:.1} GB · swap {:.1}/{:.1} GB",
+        gb(ram_used),
+        gb(ram_total),
+        gb(swap_used),
+        gb(swap_total)
+    )
+}
+
 /// How long host copies of textures the title fills must have been idle to
 /// be let go, in milliseconds, and how many bytes of them go at most (the
 /// longest idle first): none but those of ten minutes while what is in use
@@ -1034,6 +1080,21 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn memory_words_shows_ram_and_swap_in_gb() {
+        assert_eq!(super::memory_words(4096, 8192, 0, 0), "RAM 4.0/8.0 GB");
+        assert_eq!(super::memory_words(7475, 8191, 4608, 7168), "RAM 7.3/8.0 GB · swap 4.5/7.0 GB");
+    }
+
+    #[test]
+    fn host_memory_reads_ram_and_swap() {
+        let (ram_used, ram_total, swap_used, swap_total) = super::host_memory_mib();
+        eprintln!("host memory: RAM {ram_used}/{ram_total} MiB, swap {swap_used}/{swap_total} MiB");
+        assert!(ram_total > 0, "physical RAM total is reported");
+        assert!(ram_used <= ram_total);
+        assert!(swap_used <= swap_total);
+    }
+
     #[cfg(feature = "diagnostics")]
     #[test]
     #[ignore = "requires VICTORY_GPU_TIMING=batch, VICTORY_LATE_WAIT=2 and D3D12"]
@@ -6829,6 +6890,10 @@ impl HostList {
         mark_same: bool,
     ) -> Option<(u32, u32)> {
         let wanted = legal_for(copy.flags(), wanted);
+        // A write state (render target, unordered access, depth write) marks
+        // the host copy written by the GPU: never given up (VIctory-macOS's
+        // `note_state`).
+        copy.note_state(wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -9523,8 +9588,10 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
+        let (ram_used, ram_total, swap_used, swap_total) = host_memory_mib();
+        let memory = memory_words(ram_used, ram_total, swap_used, swap_total);
         let summary = format!(
-            "VIctory 4 GB | {fps:.1} FPS · {ms:.1} ms | prep {cpu:.1} · GPU wait {gpu:.1} · back {back_ms:.1} ms | {draws:.0} draws | Dathi Build v17"
+            "VIctory 4 GB | {fps:.1} FPS · {ms:.1} ms | prep {cpu:.1} · GPU wait {gpu:.1} · back {back_ms:.1} ms | {draws:.0} draws | {memory} | Dathi Build v17"
         );
         let mut text: Vec<u16> = summary.encode_utf16().collect();
         if !caption.is_empty()

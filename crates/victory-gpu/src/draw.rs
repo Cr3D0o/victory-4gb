@@ -3732,6 +3732,8 @@ impl State {
         };
         let Some(heap) = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()
         else {
+            crate::ambient::stats::reject(crate::ambient::stats::Reason::Missing);
+            once!("no stand-in for the indirect light: the view heap is not set");
             return false;
         };
         let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
@@ -3755,6 +3757,7 @@ impl State {
             Some((desc, heap.gpu_handle((start + offset * 4) / 32), resource))
         };
         let Some((of, image, _resource)) = entry(ResourceType::Uav, at) else {
+            crate::ambient::stats::reject(crate::ambient::stats::Reason::Missing);
             once!(?role, "no stand-in for the indirect light: missing image UAV");
             return false;
         };
@@ -3762,10 +3765,12 @@ impl State {
         let depth = match role {
             Role::Resolve => {
                 let Some((seen, depth, _)) = entry(ResourceType::Srv, DEPTH) else {
+                    crate::ambient::stats::reject(crate::ambient::stats::Reason::Missing);
                     once!(?role, "no stand-in for the indirect light: missing depth SRV");
                     return false;
                 };
                 if (seen.Width, seen.Height) != (of.Width, of.Height) {
+                    crate::ambient::stats::reject(crate::ambient::stats::Reason::Dimensions);
                     once!(?role, "no stand-in for the indirect light: depth dimensions differ");
                     return false;
                 }
@@ -3779,7 +3784,19 @@ impl State {
         let format = if role == Role::Resolve { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         if of.Format.0 != format || volume != (role == Role::Air) {
+            crate::ambient::stats::reject(crate::ambient::stats::Reason::Format);
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
+            return false;
+        }
+        if !crate::ambient::dims_ok(&of, if role == Role::Air { 2 } else { 1 }) {
+            crate::ambient::stats::reject(crate::ambient::stats::Reason::Dimensions);
+            once!(
+                ?role,
+                width = of.Width,
+                height = of.Height,
+                slices = of.DepthOrArraySize,
+                "no stand-in for the indirect light: image dimensions cannot be dispatched"
+            );
             return false;
         }
         // The captured Series S resolve binds two distinct full-size UAVs

@@ -76,6 +76,184 @@ use windows::core::s;
 use crate::host::{HostList, host};
 use crate::object::This;
 
+/// Counters and the throttled log line for the stand-in ([`after`], [`fill`],
+/// [`clear_march`], [`make`]). A compiled shader, a created pipeline state
+/// and a dispatch recorded in a list are counted apart. A recorded dispatch
+/// is submitted, not completed: the host does not wait on GPU work, so
+/// production cannot see completion (the tests wait on the host's fence).
+pub(crate) mod stats {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// Why the stand-in did not run for a request.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    #[repr(usize)]
+    pub(crate) enum Reason {
+        /// A pass's shader did not compile.
+        Compile,
+        /// A pass's pipeline state was not created.
+        Pipeline,
+        /// The root signature was not made.
+        Root,
+        /// A buffer, texture or view heap was not allocated.
+        Allocation,
+        /// The bound view or table is missing.
+        Missing,
+        /// Image dimensions are zero or too large for a dispatch.
+        Dimensions,
+        /// The image format, flags or dimension do not match the pass.
+        Format,
+        /// Any other refusal (no host device, an optional pass not built).
+        Other,
+    }
+
+    impl Reason {
+        pub(crate) const ALL: [Reason; 8] = [
+            Reason::Compile,
+            Reason::Pipeline,
+            Reason::Root,
+            Reason::Allocation,
+            Reason::Missing,
+            Reason::Dimensions,
+            Reason::Format,
+            Reason::Other,
+        ];
+        pub(crate) const COUNT: usize = 8;
+
+        pub(crate) const fn name(self) -> &'static str {
+            match self {
+                Reason::Compile => "compile",
+                Reason::Pipeline => "pipeline",
+                Reason::Root => "root",
+                Reason::Allocation => "allocation",
+                Reason::Missing => "missing view",
+                Reason::Dimensions => "dimensions",
+                Reason::Format => "format",
+                Reason::Other => "other",
+            }
+        }
+
+        const fn at(self) -> usize {
+            self as usize
+        }
+    }
+
+    static COMPILE_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+    static COMPILED: AtomicU64 = AtomicU64::new(0);
+    static COMPILE_FAILED: AtomicU64 = AtomicU64::new(0);
+    static PIPELINES: AtomicU64 = AtomicU64::new(0);
+    static PIPELINE_FAILED: AtomicU64 = AtomicU64::new(0);
+    static DISPATCHES: AtomicU64 = AtomicU64::new(0);
+    static REJECTED: [AtomicU64; Reason::COUNT] = [const { AtomicU64::new(0) }; Reason::COUNT];
+    /// Why the stand-in's passes are not there: the first build failure.
+    static UNAVAILABLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(Reason::Other.at());
+
+    /// A pass of the stand-in could not be built for `reason`; the first cause stays.
+    pub(crate) fn unavailable(reason: Reason) {
+        let _ = UNAVAILABLE.compare_exchange(Reason::Other.at(), reason.at(), Relaxed, Relaxed);
+    }
+
+    /// The reason requests are refused with while the passes are not there.
+    pub(crate) fn why_unavailable() -> Reason {
+        Reason::ALL[UNAVAILABLE.load(Relaxed).min(Reason::COUNT - 1)]
+    }
+
+    /// A pass's shader is about to be compiled.
+    pub(crate) fn compile_attempt() {
+        COMPILE_ATTEMPTS.fetch_add(1, Relaxed);
+    }
+
+    /// A pass's shader compiled to bytecode.
+    pub(crate) fn compiled() {
+        COMPILED.fetch_add(1, Relaxed);
+    }
+
+    /// A pass's shader did not compile.
+    pub(crate) fn compile_failed() {
+        COMPILE_FAILED.fetch_add(1, Relaxed);
+    }
+
+    /// A pass's compute pipeline state was created.
+    pub(crate) fn pipeline() {
+        PIPELINES.fetch_add(1, Relaxed);
+    }
+
+    /// A pass's compute pipeline state was not created.
+    pub(crate) fn pipeline_failed() {
+        PIPELINE_FAILED.fetch_add(1, Relaxed);
+    }
+
+    /// A dispatch was recorded in a list. It is submitted, not completed.
+    pub(crate) fn dispatched() {
+        DISPATCHES.fetch_add(1, Relaxed);
+    }
+
+    /// A request was refused for `reason`.
+    pub(crate) fn reject(reason: Reason) {
+        REJECTED[reason.at()].fetch_add(1, Relaxed);
+    }
+
+    /// The counters taken since the last call, and in between.
+    #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+    pub(crate) struct Stats {
+        pub(crate) compile_attempts: u64,
+        pub(crate) compiled: u64,
+        pub(crate) compile_failed: u64,
+        pub(crate) pipelines: u64,
+        pub(crate) pipeline_failed: u64,
+        pub(crate) dispatches: u64,
+        pub(crate) rejected: [u64; Reason::COUNT],
+    }
+
+    impl Stats {
+        /// Requests refused, for any reason.
+        pub(crate) fn dropped(&self) -> u64 {
+            self.rejected.iter().sum()
+        }
+
+        pub(crate) fn of(&self, reason: Reason) -> u64 {
+            self.rejected[reason.at()]
+        }
+
+        /// Whether anything happened since the last take.
+        pub(crate) fn any(&self) -> bool {
+            self.compile_attempts > 0 || self.dispatches > 0 || self.dropped() > 0 || self.pipeline_failed > 0
+        }
+
+        /// One line for the once-a-second log.
+        pub(crate) fn line(&self) -> String {
+            let reasons: Vec<String> = Reason::ALL
+                .iter()
+                .filter(|r| self.of(**r) > 0)
+                .map(|r| format!("{} {}", r.name(), self.of(*r)))
+                .collect();
+            format!(
+                "ambient stand-in: {} compile attempts ({} shaders compiled, {} failed), {} pipelines created ({} failed); {} dispatches recorded in lists (not GPU completions); {} rejected ({})",
+                self.compile_attempts,
+                self.compiled,
+                self.compile_failed,
+                self.pipelines,
+                self.pipeline_failed,
+                self.dispatches,
+                self.dropped(),
+                if reasons.is_empty() { "none".to_owned() } else { reasons.join(", ") },
+            )
+        }
+    }
+
+    /// The counters since the last call; zero afterwards.
+    pub(crate) fn take() -> Stats {
+        Stats {
+            compile_attempts: COMPILE_ATTEMPTS.swap(0, Relaxed),
+            compiled: COMPILED.swap(0, Relaxed),
+            compile_failed: COMPILE_FAILED.swap(0, Relaxed),
+            pipelines: PIPELINES.swap(0, Relaxed),
+            pipeline_failed: PIPELINE_FAILED.swap(0, Relaxed),
+            dispatches: DISPATCHES.swap(0, Relaxed),
+            rejected: std::array::from_fn(|i| REJECTED[i].swap(0, Relaxed)),
+        }
+    }
+}
+
 /// Programs of the title the stand-in follows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Role {
@@ -89,6 +267,54 @@ pub(crate) enum Role {
     /// Rebuilds the in-scatter marched along rays from its gathered image:
     /// followed before it runs, not after ([`clear_march`]).
     March,
+}
+
+/// Most thread groups a compute dispatch can have in one dimension (D3D12).
+const MOST_GROUPS: u32 = 65_535;
+
+/// Whether the image `d` can be dispatched by passes using 8-wide groups
+/// (and 8 x 8 x `depth` for the air, which is 2): width, height and slices
+/// above zero, the width fitting a `uint`, and each group count within
+/// D3D12's 65,535.
+pub(crate) fn dims_ok(d: &D3D12_RESOURCE_DESC, depth: u32) -> bool {
+    let w = d.Width;
+    let h = u64::from(d.Height);
+    let n = u32::from(d.DepthOrArraySize);
+    if w == 0 || w > u64::from(u32::MAX) || h == 0 || n == 0 {
+        return false;
+    }
+    let fits = |count: u64, per: u64| count.div_ceil(per) <= u64::from(MOST_GROUPS);
+    fits(w, 8) && fits(h, 8) && fits(u64::from(n), u64::from(depth))
+}
+
+/// Whether image sizes can be dispatched by the pass of `role`: the keep,
+/// place and gather dispatches are fixed; the air pass covers
+/// `slices.div_ceil(2)` groups in z, the resolve `size.div_ceil(8)` in x
+/// and y.
+pub(crate) fn views_ok(role: Role, size: [u32; 2], slices: u32) -> bool {
+    let fits = |count: u32, per: u32| count > 0 && count.div_ceil(per) <= MOST_GROUPS;
+    let depth = if role == Role::Air { 2 } else { 1 };
+    fits(size[0], 8) && fits(size[1], 8) && fits(slices, depth)
+}
+
+/// Whether `fill` can write `d`'s texels: R32_UINT with unordered access,
+/// a 2D (array) or 3D texture, and dispatches within limits.
+fn fill_ok(d: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+    d.Format == DXGI_FORMAT_R32_UINT
+        && d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
+        && (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+        && dims_ok(d, 1)
+}
+
+/// Whether `clear_march` can clamp `d`: R16G16B16A16_FLOAT with unordered
+/// access, a 2D texture, and dispatches within limits.
+fn march_ok(d: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
+    d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+        && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
+        && dims_ok(d, 1)
 }
 
 /// The program's part in this, by its name in the container.
@@ -324,7 +550,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -339,36 +565,40 @@ cbuffer Set : register(b0) {
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are. Points: three a point, red, green and blue,
-// each a mean and a direction. Both are four words a cell or a point, written
-// through InterlockedExchange: Wine's compiler stores to structured buffers
-// only through atomic exchanges, and its RWByteAddressBuffer stores but does
-// not load. Its compiler also lacks GetDimensions on RW textures: the image
-// sizes come in Set (`width`, `height`, `slices`).
+// each a mean and a direction. Both are four words a cell or a point, read
+// through structured views (u1, u2) and written through byte-address views
+// of the same buffers (u3, u4). Wine's compiler (vkd3d-shader 1.18) has no
+// structured buffer stores, and D3DMetal reads the y component of a
+// structured atomic's coordinate as an extra byte offset (an element index
+// i written through InterlockedExchange lands at word i + i / 4), so neither
+// plain stores nor atomics work there. Its RWByteAddressBuffer stores but
+// does not load. Its compiler also lacks GetDimensions on RW textures: the
+// image sizes come in Set (`width`, `height`, `slices`).
 RWStructuredBuffer<uint> cells : register(u1);
 RWStructuredBuffer<uint> points : register(u2);
+RWByteAddressBuffer put_cells : register(u3);
+RWByteAddressBuffer put_points : register(u4);
 float4 cell(uint i) {
     uint at = i * 4;
     return float4(asfloat(cells[at]), asfloat(cells[at + 1]), asfloat(cells[at + 2]), asfloat(cells[at + 3]));
 }
 void put_cell(uint i, float4 v) {
-    uint at = i * 4;
-    uint was;
-    InterlockedExchange(cells[at], asuint(v.x), was);
-    InterlockedExchange(cells[at + 1], asuint(v.y), was);
-    InterlockedExchange(cells[at + 2], asuint(v.z), was);
-    InterlockedExchange(cells[at + 3], asuint(v.w), was);
+    uint at = i * 16;
+    put_cells.Store(at, asuint(v.x));
+    put_cells.Store(at + 4, asuint(v.y));
+    put_cells.Store(at + 8, asuint(v.z));
+    put_cells.Store(at + 12, asuint(v.w));
 }
 float4 get_point(uint i) {
     uint at = i * 4;
     return float4(asfloat(points[at]), asfloat(points[at + 1]), asfloat(points[at + 2]), asfloat(points[at + 3]));
 }
 void put_point(uint i, float4 v) {
-    uint at = i * 4;
-    uint was;
-    InterlockedExchange(points[at], asuint(v.x), was);
-    InterlockedExchange(points[at + 1], asuint(v.y), was);
-    InterlockedExchange(points[at + 2], asuint(v.z), was);
-    InterlockedExchange(points[at + 3], asuint(v.w), was);
+    uint at = i * 16;
+    put_points.Store(at, asuint(v.x));
+    put_points.Store(at + 4, asuint(v.y));
+    put_points.Store(at + 8, asuint(v.z));
+    put_points.Store(at + 12, asuint(v.w));
 }
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
@@ -683,48 +913,96 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
-    let mut root: Option<ID3D12RootSignature> = None;
-    let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
-        // SAFETY: the root signature is inside the shader; plain creations.
-        unsafe {
-            if root.is_none() {
-                // As the shader's `RS`, made here: Wine's compiler embeds none.
-                use crate::rootsig::Param;
-                root = Some(crate::rootsig::make(
-                    device,
-                    &[
-                        Param::Constants { register: 0, count: SET_WORDS },
-                        Param::SrvTable { register: 0, count: 1, visibility: D3D12_SHADER_VISIBILITY_ALL },
-                        Param::UavTable { register: 0, count: 1 },
-                        Param::Uav(1),
-                        Param::Uav(2),
-                    ],
-                    "indirect light stand-in",
-                )?);
-            }
-            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                ..Default::default()
-            };
-            device.CreateComputePipelineState(&desc)
+/// Compiles `part` of [`SOURCE`] for `entry` and makes its pipeline state,
+/// counting and naming each stage that fails.
+fn build(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    part: &str,
+    entry: &str,
+) -> windows::core::Result<ID3D12PipelineState> {
+    let source = format!("#define {part}\n{SOURCE}");
+    let entry_c = std::ffi::CString::new(entry).unwrap_or_default();
+    stats::compile_attempt();
+    let (compiled, text) = crate::host::compile_log(
+        &source,
+        windows::core::PCSTR(entry_c.as_ptr().cast()),
+        s!("cs_5_1"),
+    );
+    let code = match compiled {
+        Ok(code) => {
+            stats::compiled();
+            code
+        }
+        Err(e) => {
+            stats::compile_failed();
+            stats::unavailable(stats::Reason::Compile);
+            tracing::warn!(
+                part,
+                entry,
+                error = %e,
+                compiler = text.as_deref().unwrap_or("(no message)"),
+                "ambient stand-in: a pass's shader did not compile"
+            );
+            return Err(e);
         }
     };
-    let keep = pipeline("KEEP", s!("keep"))?;
-    let mean = pipeline("KEEP", s!("mean"))?;
-    let place = pipeline("PLACE", s!("place"))?;
-    let gather = pipeline("GATHER", s!("gather"))?;
+    // SAFETY: the root signature is live; the bytecode is read during creation.
+    let made = unsafe {
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        })
+    };
+    match made {
+        Ok(pso) => {
+            stats::pipeline();
+            Ok(pso)
+        }
+        Err(e) => {
+            stats::pipeline_failed();
+            stats::unavailable(stats::Reason::Pipeline);
+            tracing::warn!(part, entry, error = %e, "ambient stand-in: a pass's pipeline state was not created");
+            Err(e)
+        }
+    }
+}
+
+fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+    // As the shader's `RS`, made here: Wine's compiler embeds none.
+    use crate::rootsig::Param;
+    let root = crate::rootsig::make(
+        device,
+        &[
+            Param::Constants { register: 0, count: SET_WORDS },
+            Param::SrvTable { register: 0, count: 1, visibility: D3D12_SHADER_VISIBILITY_ALL },
+            Param::UavTable { register: 0, count: 1 },
+            Param::Uav(1),
+            Param::Uav(2),
+            Param::Uav(3),
+            Param::Uav(4),
+        ],
+        "indirect light stand-in",
+    )
+    .map_err(|e| {
+        stats::unavailable(stats::Reason::Root);
+        tracing::warn!(error = %e, "ambient stand-in: the root signature was not made");
+        e
+    })?;
+    let keep = build(device, &root, "KEEP", "keep")?;
+    let mean = build(device, &root, "KEEP", "mean")?;
+    let place = build(device, &root, "PLACE", "place")?;
+    let gather = build(device, &root, "GATHER", "gather")?;
     // The first frame of an A/B run can have the original path selected.
     let prepare_shared = crate::opt_in!("VICTORY_GATHER_SHARED");
     #[cfg(feature = "diagnostics")]
     let prepare_shared = prepare_shared || crate::ab::bit("VICTORY_GATHER_SHARED").is_some();
     let shared_gather = prepare_shared
-        .then(|| pipeline("GATHER\n#define SHARE", s!("gather")))
-        .and_then(|made| made.inspect_err(|e| tracing::warn!(error = %e, "using the original ambient gather")).ok());
-    let raise = pipeline("RAISE", s!("raise"))?;
-    let air = pipeline("AIR", s!("clear_air"))?;
+        .then(|| build(device, &root, "GATHER\n#define SHARE", "gather"))
+        .and_then(|made| made.inspect_err(|e| tracing::warn!(error = % e, "using the original ambient gather")).ok());
+    let raise = build(device, &root, "RAISE", "raise")?;
+    let air = build(device, &root, "AIR", "clear_air")?;
     let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     let views = || -> windows::core::Result<ID3D12DescriptorHeap> {
         // SAFETY: plain heap creation.
@@ -738,19 +1016,27 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         }
     };
     let march = (march() > 0.0)
-        .then(|| pipeline("MARCH", s!("clear_march")))
+        .then(|| build(device, &root, "MARCH", "clear_march"))
         .and_then(|made| made.inspect_err(|e| tracing::warn!(error = %e, "no clamp of the marched in-scatter")).ok());
     let fill = skin_fill()
         .then(|| -> windows::core::Result<_> {
-            let fill = pipeline("FILL", s!("fill"))?;
-            let volume = pipeline("FILL
-#define VOLUME", s!("fill"))?;
-            Ok((fill, volume, views()?))
+            let fill = build(device, &root, "FILL", "fill")?;
+            let volume = build(device, &root, "FILL\n#define VOLUME", "fill")?;
+            let heap = views().inspect_err(|e| {
+                tracing::warn!(error = %e, "ambient stand-in: no view heap for the skin fill");
+            })?;
+            Ok((fill, volume, heap))
         })
         .and_then(|made| made.inspect_err(|e| tracing::warn!(error = %e, "skin: no fill of its probe images")).ok());
-    let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
+    let made = |bytes| {
+        buffer(bytes).ok_or_else(|| {
+            stats::unavailable(stats::Reason::Allocation);
+            tracing::warn!(bytes, "ambient stand-in: no GPU buffer");
+            windows::core::Error::empty()
+        })
+    };
     Ok(Pass {
-        root: root.ok_or_else(windows::core::Error::empty)?,
+        root,
         keep,
         mean,
         place,
@@ -771,9 +1057,14 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
 fn pass() -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
-        let host = host()?;
+        let Some(host) = host() else {
+            tracing::warn!("ambient stand-in: no host D3D12 device");
+            return None;
+        };
         make(&host.device, |bytes| host.uav_buffer(bytes))
-            .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
+            .inspect_err(|e| {
+                tracing::warn!(error = % e, "no stand-in for the indirect light: its shaders or resources were not made")
+            })
             .ok()
     })
     .as_ref()
@@ -808,8 +1099,23 @@ pub(crate) struct Views {
 pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     use std::sync::atomic::Ordering;
     let Some(pass) = pass() else {
+        stats::reject(stats::why_unavailable());
         return false;
     };
+    if !views_ok(role, views.size, views.slices) {
+        stats::reject(stats::Reason::Dimensions);
+        static BAD: std::sync::Once = std::sync::Once::new();
+        BAD.call_once(|| {
+            tracing::warn!(
+                ?role,
+                width = views.size[0],
+                height = views.size[1],
+                slices = views.slices,
+                "no stand-in for the indirect light: image dimensions cannot be dispatched"
+            );
+        });
+        return false;
+    }
     let (level, constant) = match set() {
         Set::Off => return false,
         Set::Estimate(level) => (level, 0.0f32),
@@ -862,10 +1168,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(5, pass.cells.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(6, pass.points.GetGPUVirtualAddress());
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
             list.count_command();
+            stats::dispatched();
             uav_barrier(l);
         };
         match role {
@@ -906,10 +1215,16 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 /// it recorded nothing.
 pub(crate) fn fill(list: &HostList, image: This, first_only: bool) -> bool {
     use std::sync::atomic::Ordering;
-    let (Some(pass), Some(host)) = (pass(), host()) else {
+    let Some(pass) = pass() else {
+        stats::reject(stats::why_unavailable());
+        return false;
+    };
+    let Some(host) = host() else {
+        stats::reject(stats::Reason::Other);
         return false;
     };
     let Some((flat, deep, views)) = &pass.fill else {
+        stats::reject(stats::Reason::Other);
         return false;
     };
     let (level, constant) = match set() {
@@ -921,16 +1236,25 @@ pub(crate) fn fill(list: &HostList, image: This, first_only: bool) -> bool {
         return false;
     }
     let Some(texture) = crate::resource::host_resource(image) else {
+        stats::reject(stats::Reason::Missing);
         return false;
     };
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
-    // (R32_UINT holding R9G9B9E5.)
-    if d.Format.0 != 42 || d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(format = d.Format.0, flags = d.Flags.0, width = d.Width, "skin: a probe image that cannot be filled");
-        });
+    if !fill_ok(&d) {
+        if dims_ok(&d, 1) {
+            stats::reject(stats::Reason::Format);
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(format = d.Format.0, flags = d.Flags.0, width = d.Width, "skin: a probe image that cannot be filled");
+            });
+        } else {
+            stats::reject(stats::Reason::Dimensions);
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(width = d.Width, height = d.Height, layers = d.DepthOrArraySize, "skin: a probe image with dimensions that cannot be filled");
+            });
+        }
         return false;
     }
     let volume = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
@@ -985,9 +1309,12 @@ pub(crate) fn fill(list: &HostList, image: This, first_only: bool) -> bool {
         l.SetComputeRootDescriptorTable(2, gpu);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(5, pass.cells.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(6, pass.points.GetGPUVirtualAddress());
         l.SetPipelineState(if volume { deep } else { flat });
         l.Dispatch((d.Width as u32).div_ceil(8), d.Height.div_ceil(8), layers);
         list.count_command();
+        stats::dispatched();
     }
     uav_barrier(l);
     list.count_command();
@@ -1012,10 +1339,16 @@ pub(crate) fn fill(list: &HostList, image: This, first_only: bool) -> bool {
 /// root signature and pipeline; false if it recorded nothing.
 pub(crate) fn clear_march(list: &HostList, image: This) -> bool {
     use std::sync::atomic::Ordering;
-    let (Some(pass), Some(host)) = (pass(), host()) else {
+    let Some(pass) = pass() else {
+        stats::reject(stats::why_unavailable());
+        return false;
+    };
+    let Some(host) = host() else {
+        stats::reject(stats::Reason::Other);
         return false;
     };
     let Some(clamp) = &pass.march else {
+        stats::reject(stats::Reason::Other);
         return false;
     };
     // (The slow mean: none with the constant, none before a keeping.)
@@ -1023,24 +1356,31 @@ pub(crate) fn clear_march(list: &HostList, image: This) -> bool {
         return false;
     }
     let Some(copy) = crate::resource::host_copy(image) else {
+        stats::reject(stats::Reason::Missing);
         return false;
     };
     // SAFETY: a live resource.
     let d = unsafe { copy.texture.GetDesc() };
-    // (R16G16B16A16_FLOAT.)
-    if d.Format.0 != 10
-        || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        || d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0
-    {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(format = d.Format.0, flags = d.Flags.0, width = d.Width, "marched in-scatter: an image that cannot be clamped");
-        });
+    if !march_ok(&d) {
+        if dims_ok(&d, 1) {
+            stats::reject(stats::Reason::Format);
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(format = d.Format.0, flags = d.Flags.0, width = d.Width, "marched in-scatter: an image that cannot be clamped");
+            });
+        } else {
+            stats::reject(stats::Reason::Dimensions);
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(width = d.Width, height = d.Height, "marched in-scatter: dimensions that cannot be clamped");
+            });
+        }
         return false;
     }
     let views = match copy.march_uav(&host.device) {
         Ok(views) => views,
         Err(e) => {
+            stats::reject(stats::Reason::Allocation);
             static WARN: std::sync::Once = std::sync::Once::new();
             WARN.call_once(|| tracing::warn!(error = %e, "no UAV for the marched in-scatter"));
             return false;
@@ -1070,9 +1410,12 @@ pub(crate) fn clear_march(list: &HostList, image: This) -> bool {
         l.SetComputeRootDescriptorTable(2, gpu);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(5, pass.cells.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(6, pass.points.GetGPUVirtualAddress());
         l.SetPipelineState(clamp);
         l.Dispatch((d.Width as u32).div_ceil(8), d.Height.div_ceil(8), 1);
         list.count_command();
+        stats::dispatched();
     }
     uav_barrier(l);
     list.count_command();
@@ -1246,3 +1589,6 @@ mod tests {
         crate::host::compile(&format!("#define MARCH\n{SOURCE}"), s!("clear_march"), s!("cs_5_1")).expect("the march clamp");
     }
 }
+
+#[cfg(test)]
+mod device;

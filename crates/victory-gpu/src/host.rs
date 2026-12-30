@@ -1798,12 +1798,12 @@ fn plane_pass() -> Option<&'static PlanePass> {
 }
 
 /// Compiles function `entry` of `source` for `target` with the system's
-/// compiler, as the indirect-argument clamp is (`crate::indirect`).
-pub(crate) fn compile(
+/// compiler; on failure, the compiler's text, if any.
+pub(crate) fn compile_log(
     source: &str,
     entry: windows::core::PCSTR,
     target: windows::core::PCSTR,
-) -> windows::core::Result<Vec<u8>> {
+) -> (windows::core::Result<Vec<u8>>, Option<String>) {
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
     let mut code: Option<ID3DBlob> = None;
@@ -1825,7 +1825,7 @@ pub(crate) fn compile(
         )
     };
     if let Err(e) = compiled {
-        if let Some(errors) = errors {
+        let text = errors.map(|errors| {
             // SAFETY: the blob's own bytes.
             let text = unsafe {
                 std::slice::from_raw_parts(
@@ -1833,16 +1833,36 @@ pub(crate) fn compile(
                     errors.GetBufferSize(),
                 )
             };
-            tracing::warn!("a shader of ours: {}", String::from_utf8_lossy(text));
-        }
-        return Err(e);
+            String::from_utf8_lossy(text).trim().to_owned()
+        });
+        return (Err(e), text);
     }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
+    let Some(code) = code else {
+        return (Err(windows::core::Error::empty()), None);
+    };
     // SAFETY: the blob's own bytes.
     let bytes = unsafe {
         std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
     };
-    Ok(bytes.to_vec())
+    (Ok(bytes.to_vec()), None)
+}
+
+/// Compiles function `entry` of `source` for `target` with the system's
+/// compiler, as the indirect-argument clamp is (`crate::indirect`).
+pub(crate) fn compile(
+    source: &str,
+    entry: windows::core::PCSTR,
+    target: windows::core::PCSTR,
+) -> windows::core::Result<Vec<u8>> {
+    match compile_log(source, entry, target) {
+        (Ok(bytes), _) => Ok(bytes),
+        (Err(e), text) => {
+            if let Some(text) = text {
+                tracing::warn!("a shader of ours: {text}");
+            }
+            Err(e)
+        }
+    }
 }
 
 impl PlanePass {
@@ -9597,6 +9617,11 @@ impl Meter {
         let indirect_stats = crate::indirect::stats::take();
         if indirect_stats.requests > 0 {
             tracing::info!("{}", indirect_stats.line());
+        }
+        // Once a second at most: the ambient stand-in since the last time.
+        let ambient_stats = crate::ambient::stats::take();
+        if ambient_stats.any() {
+            tracing::info!("{}", ambient_stats.line());
         }
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);

@@ -250,3 +250,114 @@ incomplete: the title under Wine reached its account picker at 30 fps (13
 draws a frame, `indirect=0`), not the world scene of the earlier failing
 log (`frames=27 ... draws=3 dropped=230 indirect=239`, where `indirect=`
 counts dropped indirect executions).
+
+### Ambient stand-in
+
+`victory_gpu::ambient` is the stand-in for the title's traced indirect light
+(`VICTORY_AMBIENT`). Its passes are HLSL compute shaders (`cs_5_1`) in one
+source (`SOURCE`), each compiled on first use with `D3DCompile` from
+`d3dcompiler_47`: Microsoft's on Windows, `vkd3d-shader` under Wine. Their
+compute pipeline states are made in code against one root signature built in
+code (`[RootSignature]` is not embedded under Wine): root constants b0 (14
+words, `Set`), `SRV(t0)` (depth), `UAV(u0)` (typed output image), root UAVs
+u1 and u2 (cells and points, structured reads) and u3 and u4 (the same two
+buffers, byte-address writes).
+
+Passes: `keep` and `mean` (KEEP: light cells and the slow mean), `place`
+(PLACE: where the cells are), `gather` (GATHER: per-point light; `SHARE`
+shares cell loads through groupshared memory, `VICTORY_GATHER_SHARED`),
+`raise` (RAISE: the packed light image), `clear_air` (AIR: clamps the air
+volume), `clear_march` (MARCH: clamps the marched in-scatter) and the skin
+fill (`FILL`; `VOLUME` fills a 3D image).
+
+Root cause of the Wine failure (E5005): the earlier KEEP shader asked a
+`RWTexture2D<float3>` for `GetDimensions`; `vkd3d-shader` 1.18 rejects it
+with `E5005: Method 'GetDimensions' is not defined on type
+'RWTexture2D<float3>'` (Microsoft's compiler accepts it). Image sizes now
+come to the shader through the root constants (`width`, `height`, `slices`).
+The host validates each image before a pass records work (`views_ok`,
+`dims_ok`, `fill_ok`, `march_ok`): non-zero sizes, dispatch groups within
+65,535, the expected format and unordered-access flag; `seen` clamps texel
+samples into the image and `fill` and `raise` return before writes outside
+the image.
+
+The cells and points are four-word (16-byte) records in two device buffers,
+read through `RWStructuredBuffer<uint>` views (u1, u2) and written through
+`RWByteAddressBuffer` views of the same buffers (u3, u4), with a UAV barrier
+between passes. Neither single route works under Wine on D3DMetal:
+
+- `vkd3d-shader` 1.18 does not implement stores to structured buffers
+  (`Structured buffers store is not implemented`) and has no `Load` on
+  `RWByteAddressBuffer`; it compiles `Store` and `Store4`.
+- `InterlockedExchange` on a structured buffer compiles, but D3DMetal under
+  Wine addresses element `i` at word `i + i / 4`: vkd3d emits the coordinate
+  as a scalar, and D3DMetal reads its y component as an extra byte offset.
+  vkd3d's own SPIR-V emitter reads the same coordinate the same way. Probes:
+  a structured atomic at elements 0, 4, 8, 12 lands at words 0, 5, 10, 15,
+  while a plain structured load and a raw `Store` give the exact word.
+- Typed `RWBuffer<T>` shaders compile with vkd3d 1.18, but D3DMetal's
+  pipeline compiler overflows its stack creating their compute pipeline
+  state, so they are not used.
+
+Writes therefore go through `put_cells`/`put_points` (`Store` at `i * 16`
+and +4, +8, +12) and reads through `cell`/`get_point`
+(`cells[4 * i + 0..3]`). Typed `RWTexture2D` UAVs (u0) still carry the
+outputs (radiance, scattered, marched, filled, light).
+
+Validation and diagnostics: a pass that cannot run is refused and counted
+with a `Reason` (`compile`, `pipeline`, `root`, `allocation`, `missing
+view`, `dimensions`, `format`, `other`), with a warning logged at most once
+for that case. A failed shader compile or pipeline creation logs the pass,
+stage and compiler text: a required pass fails `make` (the stand-in does not
+run, with warnings) and an optional pass (shared gather, march, fill) is
+disabled with a warning; a failure never turns the stand-in off silently.
+`ambient::stats` counts compile attempts, compiled shaders, compile
+failures, created pipelines, pipeline failures, dispatches recorded in
+lists, and refusals by reason. `host::Meter::frame` logs one line a second
+while anything happened:
+
+    ambient stand-in: <n> compile attempts (<ok> shaders compiled, <failed> failed), <n> pipelines created (<failed> failed); <n> dispatches recorded in lists (not GPU completions); <n> rejected (<reasons|none>)
+
+A recorded dispatch is not a completed one: production does not wait on GPU
+work and cannot see completion. The device tests wait on a fence and read
+the outputs back.
+
+Compiler compatibility: validated with `vkd3d-shader` 1.18 under Wine
+(`target/wine-cx`, Apple D3DMetal, Apple M3 host) through `D3DCompile`
+(`d3dcompiler_47`), shader model `cs_5_1`. Other compiler versions may
+accept the old `GetDimensions` form or plain structured stores and behave
+differently; Microsoft's `d3dcompiler_47` accepts the current shader.
+
+Tests (`ambient::device`, on the host's D3D12 device under Wine on D3DMetal,
+ignored when there is no host device): the old GetDimensions shader still
+fails with E5005 on the machine's compiler; fill against the CPU reference
+on 7 × 5 × 3, non-square, 9 × 9 × 3 volume and 1920 × 1080 images; keep and
+mean against the CPU reference on 128 × 72 R11G11B10 (the slow mean reads
+and writes one cell through two views); place, gather and raise against the
+CPU reference on 1 × 1, 7 × 5, 13 × 9 and 160 × 90 images with non-zero
+light cells; clear_air on a 5 × 3 × 4 volume and clear_march on 6 × 4
+R16G16B16A16 (NaN, infinity, the cap, alpha kept); invalid and oversized
+dimensions and wrong formats and flags; pipeline and allocation failures;
+and stats stages and counters. The shared gather (`SHARE`, only with
+`VICTORY_GATHER_SHARED`) stores to indexed groupshared memory, which
+vkd3d 1.18 refuses with E5017, so it is off under Wine and not run by the
+tests; the missing-view refusals in `draw.rs` are counted and warned once,
+and have no device test. Sizes that are not multiples of the group size cover boundary
+coordinates and thread-group boundaries. R11G11B10 results allow one step
+of that format: D3DMetal truncates its mantissa on store.
+
+Measured on the D3DMetal device under Wine (`measure_ambient_costs`, ignored
+by default): compiling RAISE (`cs_5_1`) 36.8 ms (43,308 bytes); root
+signature 0.13 ms; `CreateComputePipelineState` 0.11 ms; `make` of all
+passes, root signature and both buffers 285 ms; `uav_buffer(73,744)`
+0.23 ms; FILL 640 × 360 recorded in a list 24 µs, the same submitted and
+waited for 340 µs. GPU memory: cells 73,744 B, points 691,200 B, and 4,096
+descriptor slots of 24 B (98,304 B) for the fill views.
+
+Limits: production has no GPU-completion or GPU-failure counter (dispatches
+are counted when recorded in a list); compile and pipeline creation happen
+once per pass, so a failure is logged once. GTA VI under Wine reached the
+account picker at 30 fps (13 draws a frame) with no ambient compile error
+and no ambient dispatch; the world scene was not reached, so in-game
+ambient rendering is not verified and this part does not claim the title's
+world loading is fixed.

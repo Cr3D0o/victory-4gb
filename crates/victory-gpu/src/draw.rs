@@ -3603,6 +3603,7 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        list.count_command();
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -4140,6 +4141,7 @@ impl State {
                     }
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    list.count_command();
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -4629,6 +4631,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            list.count_command();
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -4734,6 +4737,7 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            list.count_command();
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -4824,13 +4828,16 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        use crate::indirect::stats::{Path, Reason};
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
+            crate::indirect::stats::reject(Reason::Other);
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            crate::indirect::stats::reject(Reason::Other);
             return false;
         }
         const DRAW: u32 = 0;
@@ -4841,7 +4848,13 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
+        // Counts a drop for `reason` and tells diagnostics why.
+        let reject = |reason: Reason, what: &str| {
+            crate::indirect::stats::reject(reason);
+            why(what);
+        };
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            crate::indirect::stats::reject(Reason::Pipeline);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
@@ -4870,22 +4883,25 @@ impl State {
             _ => false,
         };
         if !matches_kind {
-            why(&format!(
-                "pipeline mismatch (compute {}, mesh {}, topology {})",
-                p.compute, p.mesh, self.topology
-            ));
+            reject(
+                Reason::Pipeline,
+                &format!(
+                    "pipeline mismatch (compute {}, mesh {}, topology {})",
+                    p.compute, p.mesh, self.topology
+                ),
+            );
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {
-            why("arguments outside title buffers");
+            reject(Reason::Range, "arguments outside title buffers");
             return false;
         };
         let counter = match count {
             Some(at) => match crate::shadow::find_any(at, 4) {
                 Some(s) => Some((s, at)),
                 None => {
-                    why("count outside title buffers");
+                    reject(Reason::Range, "count outside title buffers");
                     return false;
                 }
             },
@@ -4895,13 +4911,15 @@ impl State {
             .then(|| host_signature(kind, stride))
             .flatten()
         else {
-            why("no host signature");
+            reject(Reason::Signature, "no host signature");
             return false;
         };
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
-            why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
+            reject(Reason::Other, "mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        // Signature, kind, pipeline and range are accepted from here on.
+        crate::indirect::stats::validated();
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
@@ -4935,6 +4953,7 @@ impl State {
             .filter(|w| same(w) && offset >= w.base)
             .filter(|w| (offset - w.base) % u64::from(w.step) == 0 && (offset - w.base) / u64::from(w.step) < u64::from(w.records))
             .map(|w| (w.scratch.clone(), offset - w.base));
+        let from_batch = batch.is_some();
         let (bounded, at) = match batch.or(hit) {
             Some(hit) => hit,
             None => {
@@ -4976,7 +4995,15 @@ impl State {
                 };
                 let Some(bounded) = bounded else {
                     self.window = None;
-                    why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                    let layout = crate::indirect::validate_layout(
+                        (kind, step, records),
+                        offset,
+                        counter.as_ref().map(|(_, at)| *at),
+                    );
+                    reject(
+                        if layout.is_none() { Reason::Range } else { Reason::Clamp },
+                        "not bounded (no clamp, or arguments not 4-byte aligned)",
+                    );
                     return false;
                 };
                 self.host_pipeline = 0;
@@ -5002,7 +5029,7 @@ impl State {
             _ => false,
         };
         if !ran {
-            why("prepare failed");
+            reject(Reason::Prepare, "prepare failed");
             return false;
         }
         #[cfg(feature = "diagnostics")]
@@ -5026,6 +5053,17 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        list.count_command();
+        crate::indirect::stats::submitted(
+            if from_batch {
+                Path::Batched
+            } else if windowed {
+                Path::Window
+            } else {
+                Path::Single
+            },
+            kind == DISPATCH,
+        );
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
@@ -5088,7 +5126,7 @@ mod thread_tests {
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+pub(crate) fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());
     thread_local! {

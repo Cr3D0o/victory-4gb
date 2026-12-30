@@ -1262,8 +1262,11 @@ mod dump {
                 // has not used the arena yet.
                 unsafe {
                     list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.count_command();
                     list.list.CopyBufferRegion(&to, 0, buffer, 0, ARENA);
+                    list.count_command();
                     list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                    list.count_command();
                 }
                 list.keep(&to);
                 copies.push((to, data as usize));

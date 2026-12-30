@@ -3830,8 +3830,11 @@ pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
     }
 }
 
-/// Whether a buffer view is brought up to date in the host copy its slot
-/// shows ([`buffer_copy`]). On by default; `VICTORY_VIEW_EXTENT=0` looks the
+/// Whether a buffer view's slot ([`make`]) and its refresh ([`buffer_copy`])
+/// find the copy by the whole buffer the view is of ([`buffer_extent`]): its
+/// whole copy, or where that buffer is served as windows (over the card's
+/// target or with RAM short, [`crate::shadow::find_view`]) a window of the
+/// range the view reads. On by default; `VICTORY_VIEW_EXTENT=0` looks the
 /// copy up by the view's range alone, as before.
 fn view_extent() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3841,29 +3844,29 @@ fn view_extent() -> bool {
 /// The host copy buffer view `view` reads, and the title range (address,
 /// bytes) it reads there; `None` for other views and empty ranges.
 ///
-/// The copy is the one the view's slot shows: [`make`] finds it by the
-/// whole buffer the view is of ([`buffer_extent`]). Looked up by the range
-/// the view reads, as it was, the copy is another one wherever the two
-/// lookups differ: for memory outside buffer objects, a view of a part of a
-/// buffer that crosses a window line (the buffer's window is two cells, the
-/// part's one), and for buffer objects, a part that also lies in a smaller
-/// buffer object. The slot then showed a copy nothing brought up to date,
-/// and what shaders wrote through it was looked for in the other copy.
+/// The copy is the one the view's slot shows: [`make`] finds it as here, by
+/// the whole buffer the view is of ([`buffer_extent`]); where that buffer
+/// is served as windows (over the card's target or with RAM short,
+/// [`crate::shadow::find_view`]) both get a window of the range the view
+/// reads. Looked up by the view's range alone (`VICTORY_VIEW_EXTENT=0`),
+/// the copy was another one wherever the two lookups differed: for memory
+/// outside buffer objects, a view of a part of a buffer that crosses a
+/// window line (the buffer's window is two cells, the part's one), and for
+/// buffer objects, a part that also lies in a smaller buffer object. The
+/// slot then showed a copy nothing brought up to date, and what shaders
+/// wrote through it was looked for in the other copy.
 pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
     }
-    if view_extent()
-        && let Some((base, width)) = buffer_extent(view)
-        // (The console is lax: a view may begin past its buffer's end.)
-        && address >= base
-        && address - base < width.max(1)
-        && let Some(shadow) = crate::shadow::find(base, width)
-    {
-        return Some((view_home(shadow, address, len, view_elements(view)?), address, len));
-    }
-    let shadow = crate::shadow::find(address, len)?;
+    let shadow = if view_extent() && let Some((base, width)) = buffer_extent(view) {
+        // (The console is lax: a view may begin past its buffer's end;
+        // `find_view` leaves such views on the buffer's whole copy, if any.)
+        crate::shadow::find_view(base, width, address, len)?
+    } else {
+        crate::shadow::find(address, len)?
+    };
     Some((view_home(shadow, address, len, view_elements(view)?), address, len))
 }
 
@@ -4017,24 +4020,39 @@ fn buffer_srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
-    let mut offset = shadow.offset(address);
     let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
-    let own = unsafe { &mut desc.Anonymous.Buffer };
-    let start = address + own.FirstElement * unit;
-    let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let (first, count) = unsafe {
+        let own = desc.Anonymous.Buffer;
+        (own.FirstElement, own.NumElements)
+    };
+    // The range the view reads: the copy is its buffer's whole copy, or a
+    // window of this range where the buffer is served as windows
+    // (`crate::shadow::find_view`).
+    let start = address.checked_add(first.checked_mul(unit)?)?;
+    let bytes = u64::from(count).checked_mul(unit)?;
+    let mut shadow = if view_extent() {
+        crate::shadow::find_view(address, len, start, bytes)?
+    } else {
+        crate::shadow::find(address, len)?
+    };
+    let mut offset = shadow.offset(start);
+    // SAFETY: a buffer view's union member.
+    let kind = unsafe {
+        let own = desc.Anonymous.Buffer;
+        (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32)
+    };
+    let home = view_home(shadow.clone(), start, bytes, kind);
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
         (shadow, offset) = (home, 0);
-        own.FirstElement = 0;
+        desc.Anonymous.Buffer.FirstElement = 0;
     }
     // A structured view as a raw view of the same bytes (see `raw_window`).
     // SAFETY: a buffer view's union member.
     let structured = unsafe { desc.Anonymous.Buffer };
     let window = (desc.Format == DXGI_FORMAT_UNKNOWN)
-        .then(|| raw_window(offset, structured.FirstElement, structured.NumElements, structured.StructureByteStride))
+        .then(|| raw_window(offset, 0, structured.NumElements, structured.StructureByteStride))
         .flatten();
     if let Some((first, count)) = window {
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -4057,7 +4075,7 @@ fn buffer_srv(
             );
             return None;
         }
-        buffer.FirstElement += offset / element;
+        buffer.FirstElement = offset / element;
     }
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
@@ -4124,7 +4142,6 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
     let unit = {
         // SAFETY: a buffer view's union member.
         let b = unsafe { desc.Anonymous.Buffer };
@@ -4138,13 +4155,24 @@ fn buffer_uav(
     };
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
-    let start = address + own.FirstElement * unit;
+    let first = own.FirstElement;
+    let count = own.NumElements;
+    // The range the view reads: the copy is its buffer's whole copy, or a
+    // window of this range where the buffer is served as windows
+    // (`crate::shadow::find_view`).
+    let start = address.checked_add(first.checked_mul(unit)?)?;
+    let bytes = u64::from(count).checked_mul(unit)?;
+    let mut shadow = if view_extent() {
+        crate::shadow::find_view(address, len, start, bytes)?
+    } else {
+        crate::shadow::find(address, len)?
+    };
+    let mut offset = shadow.offset(start);
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
-    let mut address = address;
+    let home = view_home(shadow.clone(), start, bytes, kind);
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
-        (shadow, address) = (home, start);
+        (shadow, offset) = (home, 0);
         own.FirstElement = 0;
     }
     // SAFETY: a live buffer.
@@ -4162,10 +4190,9 @@ fn buffer_uav(
     } else {
         crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
     };
-    let offset = shadow.offset(address);
     // A structured view as a raw view of the same bytes (see `raw_window`).
     let window = (desc.Format == DXGI_FORMAT_UNKNOWN)
-        .then(|| raw_window(offset, buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride))
+        .then(|| raw_window(offset, 0, buffer.NumElements, buffer.StructureByteStride))
         .flatten();
     if let Some((first, count)) = window {
         buffer.FirstElement = first;
@@ -4177,7 +4204,7 @@ fn buffer_uav(
             once!(offset, element, "unordered buffer view not on an element of its host copy");
             return None;
         }
-        buffer.FirstElement += offset / element;
+        buffer.FirstElement = offset / element;
     }
     buffer.CounterOffsetInBytes = 0;
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
@@ -5648,6 +5675,54 @@ mod tests {
             // SAFETY: a live buffer.
             assert_eq!(width(&v), unsafe { copy.buffer.GetDesc() }.Width);
         }
+    }
+
+    /// A title buffer served as windows (`crate::shadow`): the slot and the
+    /// copy brought up to date are both a window of the range the view
+    /// reads, not a copy of the whole buffer.
+    #[test]
+    fn a_windowed_buffers_view_shows_and_refreshes_a_window_of_its_range() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let len = 32u64 << 20;
+        let memory = vec![0u8; len as usize];
+        let base = memory.as_ptr() as u64;
+        const RESOURCE: usize = 0x4c8f_1001;
+        crate::shadow::register(RESOURCE, base, len);
+        assert!(crate::shadow::mark_windows(RESOURCE, base));
+        // SAFETY: a plain CPU-side heap of one view.
+        let cpu: ID3D12DescriptorHeap = unsafe {
+            host.device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+        }
+        .unwrap();
+        // SAFETY: a live heap.
+        let at = unsafe { cpu.GetCPUDescriptorHandleForHeapStart() };
+        // A raw view of 32 dwords (128 bytes) at 17 MiB into the buffer.
+        let offset = 17u64 << 20;
+        let resource: [u32; 14] = [1, 0, 0, 0, len as u32, (len >> 32) as u32, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+        let mut desc = [0u32; 16];
+        let first = (offset / 4) as u32;
+        desc[..10].copy_from_slice(&[39, 1, 5768, 0, first, 0, 32, 0, 1, 0]);
+        (desc[10], desc[11]) = (base as u32, (base >> 32) as u32);
+        let v = View::Placed(false, resource, desc);
+        let view_at = base + offset;
+        let (copy, address, bytes) = buffer_copy(&v).expect("a window");
+        assert_eq!((address, bytes), (view_at, 128));
+        let (start, span) = copy.span();
+        assert!(start <= view_at && start + span >= view_at + 128, "holds the view");
+        assert!(span < len, "a window, not the whole buffer");
+        // The slot shows the copy `buffer_copy` brings up to date.
+        let made = make(&v, at).expect("a view").expect("a buffer");
+        // SAFETY: live buffers.
+        let (made, shown) = unsafe { (made.GetDesc().Width, copy.buffer.GetDesc().Width) };
+        assert_eq!(made, shown);
+        crate::shadow::unregister(RESOURCE, base);
     }
 
     #[test]

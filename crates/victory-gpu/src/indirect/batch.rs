@@ -29,8 +29,7 @@ pub(crate) const SOURCES: usize = 4;
 /// as often still fits 32 bits.
 pub(crate) const TIMES: u32 = 31;
 
-pub(crate) const SOURCE: &str = r#"
-ByteAddressBuffer src0 : register(t0);
+pub(crate) const SOURCE: &str = r#"ByteAddressBuffer src0 : register(t0);
 ByteAddressBuffer src1 : register(t1);
 ByteAddressBuffer src2 : register(t2);
 ByteAddressBuffer src3 : register(t3);
@@ -38,21 +37,66 @@ ByteAddressBuffer src3 : register(t3);
 // (4-7), words (8-11) and the executions that read it (16-31); the
 // record's offset in the source; its place in the scratch buffer; nothing.
 ByteAddressBuffer jobs : register(t4);
-// Written as words: Wine's compiler stores to structured buffers only.
-RWStructuredBuffer<uint> dst_args : register(u0);
-// In words: 0 the budget, 1-4 diagnostics.
+// Written as bytes: Wine's compiler stores through a byte-address buffer
+// (not a structured buffer), and loads not through it.
+RWByteAddressBuffer dst_args : register(u0);
+// In words: 0 the budget, 1-4 diagnostics. Atomics only: Wine's compiler
+// does not store to structured buffers.
 RWStructuredBuffer<uint> budget : register(u1);
 static const uint BUDGET = 1u << 27;
 static const uint GROUPS = 1u << 20;
-groupshared uint costs[64];
-groupshared uint fits[64];
-groupshared uint largest_asked;
-groupshared uint all_asked;
 uint load(uint source, uint at) {
     if (source == 0) return src0.Load(at);
     if (source == 1) return src1.Load(at);
     if (source == 2) return src2.Load(at);
     return src3.Load(at);
+}
+// The words of a record as the clamp leaves them, in `words`, and what it
+// charges the budget, the executions that read it included: `w0`, `w1` and
+// (for groups) `w2` are the record's first words read from its source. A
+// group charges the budget once, in lane order, its thread 0 walking its
+// records through this again: Wine's compiler stores nothing to groupshared
+// arrays (nor to structured buffers), so the costs of the records and
+// whether each fitted cannot pass through shared memory. As the clamp of
+// one execution (`super::SOURCE`) bounds them.
+uint clamp_words(uint kind, uint w0, uint w1, uint w2, uint times, out uint3 words) {
+    if (kind <= 1) {
+        if (w0 >= 1u << 23) {
+            w0 = 0;
+            w1 = 0;
+        }
+        w1 = min(w1, (1u << 26) / max(w0, 1u));
+        words = uint3(w0, w1, w2);
+        return w0 * w1 * times;
+    } else if (kind == 2) {
+        uint3 g = min(uint3(w0, w1, w2), uint3(w0 <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
+        if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
+            g = uint3(0, 0, 0);
+        }
+        words = g;
+        return g.x * g.y * g.z * 64u * times;
+    }
+    if (w0 > 65535u) {
+        w0 = 0;
+        w1 = 0;
+        w2 = 0;
+    }
+    w1 = min(w1, 1u);
+    w2 = min(w2, 1u);
+    words = uint3(w0, w1, w2);
+    return w0 * w1 * w2 * 128u * times;
+}
+// What a job's record charges the budget, the record read again from its
+// source.
+uint job_cost(uint4 job, uint kind) {
+    uint source = job.x & 3;
+    uint at = job.y;
+    uint w0 = load(source, at);
+    uint w1 = load(source, at + 4);
+    uint w2 = 0;
+    if (kind > 1) w2 = load(source, at + 8);
+    uint3 words;
+    return clamp_words(kind, w0, w1, w2, job.x >> 16, words);
 }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
@@ -60,15 +104,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     bool active = id.x < count;
     uint4 job = uint4(0, 0, 0, 0);
     uint record[5] = {0, 0, 0, 0, 0};
-    uint cost = 0;
-    uint asked = 0;
     uint kind = 0;
     uint words = 0;
-    if (gi == 0) {
-        largest_asked = 0;
-        all_asked = 0;
-    }
-    // As the clamp of one execution (`super::SOURCE`) bounds them.
     if (active) {
         job = jobs.Load4(16 + id.x * 16);
         kind = (job.x >> 4) & 15;
@@ -76,43 +113,26 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         for (uint w = 0; w < words; w++) {
             record[w] = load(job.x & 3, job.y + w * 4);
         }
-        if (kind <= 1) {
-            if (record[0] >= 1u << 23) {
-                record[0] = 0;
-                record[1] = 0;
-            }
-            record[1] = min(record[1], (1u << 26) / max(record[0], 1u));
-            cost = record[0] * record[1];
-        } else if (kind == 2) {
-            uint3 g = uint3(record[0], record[1], record[2]);
-            g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
-            if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
-                g = uint3(0, 0, 0);
-            }
-            cost = g.x * g.y * g.z * 64u;
-            record[0] = g.x;
-            record[1] = g.y;
-            record[2] = g.z;
-        } else {
-            if (record[0] > 65535u) {
-                record[0] = 0;
-                record[1] = 0;
-                record[2] = 0;
-            }
-            asked = record[0];
-            record[1] = min(record[1], 1u);
-            record[2] = min(record[2], 1u);
-            cost = record[0] * record[1] * record[2] * 128u;
+        uint3 clamped;
+        clamp_words(kind, record[0], record[1], record[2], job.x >> 16, clamped);
+        record[0] = clamped.x;
+        record[1] = clamped.y;
+        record[2] = clamped.z;
+        // Written as if the record fits; thread 0 empties the ones that do
+        // not, once the group's records are charged.
+        for (uint s = 0; s < words; s++) {
+            dst_args.Store(job.z + s * 4, record[s]);
         }
-        cost *= job.x >> 16;
+        // Diagnostics: the groups the mesh records ask for.
+        if (kind > 2 && record[0] > 0) {
+            uint was;
+            InterlockedMax(budget[1], record[0], was);
+            InterlockedAdd(budget[2], min(record[0], 1u << 24), was);
+        }
     }
-    costs[gi] = cost;
-    GroupMemoryBarrierWithGroupSync();
-    if (active && kind > 2) {
-        uint was;
-        InterlockedMax(largest_asked, asked, was);
-        InterlockedAdd(all_asked, min(asked, 1u << 24), was);
-    }
+    // (The group's records are written before thread 0 empties those that
+    // did not fit.)
+    DeviceMemoryBarrierWithGroupSync();
     uint first = id.x - gi;
     uint n = count > first ? min(64u, count - first) : 0u;
     if (gi == 0 && n > 0) {
@@ -122,7 +142,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         while (before < BUDGET) {
             uint next = before;
             for (uint j = 0; j < n; j++) {
-                uint c = costs[j];
+                uint4 other = jobs.Load4(16 + (first + j) * 16);
+                uint c = job_cost(other, (other.x >> 4) & 15);
                 if (c > 0 && next < BUDGET) {
                     next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
                 }
@@ -137,15 +158,23 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint refused = 0;
         uint biggest = 0;
         for (uint k = 0; k < n; k++) {
-            uint c = costs[k];
-            uint fit = 1;
+            uint4 other = jobs.Load4(16 + (first + k) * 16);
+            uint jkind = (other.x >> 4) & 15;
+            uint c = job_cost(other, jkind);
+            bool fit = true;
             if (c > 0) {
-                fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                fit = at < BUDGET && BUDGET - at >= c;
                 at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
-                refused += 1 - fit;
+                refused += fit ? 0u : 1u;
                 biggest = max(biggest, c);
             }
-            fits[k] = fit;
+            if (!fit) {
+                dst_args.Store(other.z, 0);
+                dst_args.Store(other.z + 4, 0);
+                if (jkind > 1) {
+                    dst_args.Store(other.z + 8, 0);
+                }
+            }
         }
         // Diagnostics: the records that run empty for want of budget, and
         // the largest cost there was (small ones are not told).
@@ -156,25 +185,6 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (biggest >= (1u << 22)) {
             InterlockedMax(budget[4], biggest, told);
         }
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (gi == 0 && n > 0 && all_asked > 0) {
-        uint was;
-        InterlockedMax(budget[1], largest_asked, was);
-        InterlockedAdd(budget[2], all_asked, was);
-    }
-    if (!active) {
-        return;
-    }
-    if (fits[gi] == 0) {
-        record[0] = 0;
-        record[1] = 0;
-        if (kind > 1) {
-            record[2] = 0;
-        }
-    }
-    for (uint s = 0; s < words; s++) {
-        dst_args[job.z / 4 + s] = record[s];
     }
 }
 "#;
@@ -244,6 +254,7 @@ impl Table {
         }
         self.times.push(1);
         self.known.insert(key, i);
+        super::stats::clamped(1);
         // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
         unsafe {
             let to = table.add(4 + 4 * i as usize);

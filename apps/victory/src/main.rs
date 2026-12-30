@@ -5,6 +5,7 @@
 
 mod census;
 mod inspect;
+mod interpret;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -131,6 +132,18 @@ enum Command {
         #[arg(long, hide = true)]
         these: Option<String>,
     },
+    /// Read a title executable and map each Xbox function it imports to
+    /// what runs it here: our runtime, Wine (host), or a stub. Writes the
+    /// table under `<cache>/interpret/`.
+    Interpret {
+        exe: PathBuf,
+        /// Print every `dll!function` and its handler.
+        #[arg(long)]
+        list: bool,
+        /// Where to write the table (default: `<cache>/interpret/`).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -220,6 +233,7 @@ fn main() -> Result<()> {
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Interpret { exe, list, out } => interpret::run(&exe, list, out),
         Command::Run {
             exe,
             unimplemented,

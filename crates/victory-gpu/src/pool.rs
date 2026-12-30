@@ -30,7 +30,8 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 const BLOCK: u64 = 64 << 20;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
-/// The same while the card has room ([`room`]): 4 GiB of them.
+/// What [`room`] once kept while the card had room (4 GiB). [`room`] now
+/// keeps 1 or 2 of them by [`crate::cardmem`]; this is left for the tests.
 const SPARE_KEPT: usize = 64;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
@@ -38,12 +39,17 @@ const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
-/// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
+/// Sets how many empty blocks stay, by the card's memory (budget and use)
+/// and the computer's RAM: the empty blocks are the layer's cache and go
+/// first, as in larp-more-better's card memory rules
+/// ([`crate::cardmem::texture_spares`], [`crate::cardmem::staging_spares`]).
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let keep = crate::host::keep_freed();
+    let short = crate::cardmem::ram_short();
+    let figures = crate::cardmem::figures_from(memory);
+    let limit = crate::cardmem::texture_spares(figures, keep, pressure, short);
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
@@ -51,22 +57,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
     }
+    let staging_limit = crate::cardmem::staging_spares(
+        figures,
+        keep,
+        pressure,
+        short,
+        crate::residency::critical_commit(),
+        crate::residency::limited_host_ram(),
+    );
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1
-        } else {
-            limit
-        };
         pool.reclaim(tick, staging_limit, true);
-    }
-}
-
-fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
-    match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
-        _ => SPARE,
     }
 }
 
@@ -279,7 +279,17 @@ impl<B: Clone> Pool<B> {
         if now < self.retry_growth_at {
             return None;
         }
-        let block = make();
+        let mut block = make();
+        if block.is_none() {
+            // The pool's cache goes first (larp's card memory classes): drop
+            // its empty blocks and try once more, as the emergency reclaim of
+            // [`crate::cardmem::reclaim`] does for the staging pool.
+            let before = self.blocks();
+            self.reclaim(now, 0, true);
+            if self.blocks() < before {
+                block = make();
+            }
+        }
         if block.is_none() {
             self.retry_growth_at = now.saturating_add(500);
         }
@@ -338,6 +348,11 @@ impl<B: Clone> Pool<B> {
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
+
+    /// Blocks with nothing in them (the cache, dropped first).
+    fn empty(&self) -> u64 {
+        self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count() as u64
+    }
 }
 
 /// A mapped upload buffer's memory.
@@ -360,6 +375,32 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+}
+
+/// Drops every empty block of both pools now and returns the bytes freed:
+/// the emergency reclaim of a refused allocation ([`crate::cardmem::reclaim`]).
+pub(crate) fn trim_all() -> u64 {
+    let tick = now();
+    let mut freed = 0;
+    if let Ok(mut pool) = TEXTURES.try_lock() {
+        let before = pool.blocks();
+        pool.reclaim(tick, 0, true);
+        freed += (before - pool.blocks()) as u64 * BLOCK;
+    }
+    if let Ok(mut pool) = STAGING.try_lock() {
+        let before = pool.blocks();
+        pool.reclaim(tick, 0, true);
+        freed += (before - pool.blocks()) as u64 * BLOCK;
+    }
+    freed
+}
+
+/// For the card memory line ([`crate::cardmem::report`]): bytes and empty
+/// blocks of the texture pool and of the staging pool.
+pub(crate) fn account() -> [u64; 4] {
+    let tex = TEXTURES.try_lock().map(|p| (p.blocks() as u64 * BLOCK, p.empty())).unwrap_or((0, 0));
+    let staging = STAGING.try_lock().map(|p| (p.blocks() as u64 * BLOCK, p.empty())).unwrap_or((0, 0));
+    [tex.0, tex.1, staging.0, staging.1]
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -598,11 +639,22 @@ mod tests {
     }
 
     #[test]
-    fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
-        assert_eq!(spares(None, true), SPARE);
+    fn empty_blocks_are_the_cache_and_go_first() {
+        let (mib, gib) = (1u64 << 20, 1u64 << 30);
+        // A 24 GiB card with room keeps 2 empty blocks; the 8 GB Mac's 5461 MB keeps 1.
+        let big = crate::cardmem::figures_from(Some([24 * gib, 0, 0, 0]));
+        let small = crate::cardmem::figures_from(Some([5461 * mib, 0, 0, 0]));
+        assert_eq!(crate::cardmem::texture_spares(big, true, false, false), 2);
+        assert_eq!(crate::cardmem::texture_spares(small, true, false, false), 1);
+        // Near the target a tight card keeps none; over the target none either.
+        let near = crate::cardmem::figures_from(Some([5461 * mib, 5461 * mib - 400 * mib, 0, 0])).unwrap();
+        assert!(near.near_target());
+        assert_eq!(crate::cardmem::texture_spares(Some(near), true, false, false), 0);
+        let over = crate::cardmem::figures_from(Some([5461 * mib, 5461 * mib, 0, 0])).unwrap();
+        assert_eq!(crate::cardmem::texture_spares(Some(over), true, false, false), 0);
+        // With freed blocks not kept, or without the system's reading: the pool's own base.
+        assert_eq!(crate::cardmem::texture_spares(Some(over), false, false, false), SPARE);
+        assert_eq!(crate::cardmem::texture_spares(None, true, false, false), SPARE);
     }
 
     #[test]

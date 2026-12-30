@@ -97,3 +97,156 @@ the lanes take, from structurisation), and accessed with a non-uniform heap
 index in one pass. `victory translate`
 runs every shader it finds (containers, SGD5 files) through these and
 lists what they cannot handle yet.
+
+### Indirect argument clamps
+
+`victory_gpu::indirect` (one execution) and `indirect::batch` (many) clamp
+the title's indirect arguments on the GPU before an indirect draw or
+dispatch reads them. Each is an HLSL compute shader (`cs_5_1`) compiled on
+first use with `D3DCompile` from `d3dcompiler_47`: Microsoft's on Windows,
+`vkd3d-shader` under Wine. The root signature is made in code, because
+under Wine `D3DCompile` does not embed `[RootSignature]`.
+
+Compiler compatibility rules, from what `vkd3d-shader` 1.18 rejected:
+
+- No indexed stores to `groupshared` memory (`E5017: Store to indexed TGSM`).
+  Thread 0 of each group charges the group's records alone: it walks the
+group's records (at most 64) again from the source or jobs buffer and zeros
+those that do not fit, after a `DeviceMemoryBarrierWithGroupSync`. There
+are no shared arrays.
+- No stores to structured buffers: clamped arguments are written through a
+  `RWByteAddressBuffer`; the list's `budget` is a `RWStructuredBuffer<uint>`
+  touched by `Interlocked*` atomics only.
+
+Registers: one execution binds `Record` (b0), `src_args` (t0), `count_buf`
+(t1), `dst_args` (u0) and `budget` (u1); the batch binds `src0`-`src3`
+(t0-t3), `jobs` (t4), `dst_args` (u0) and `budget` (u1).
+
+When a clamp fails, the log names the shader (`clamp` or `batch`), the failing
+stage (root signature, compile, pipeline state), the variant (`WIDEST`,
+`REST`), the compiler's message and that no retry was made. A last warning
+with stage `fallback` says what is done instead: a failed batch clamp falls
+back to clamping one record at a time; a failed single clamp drops indirect
+execution. With no host device the stage is `device` and the message says so.
+Tests in `victory-gpu`
+(`the_clamps_compile`,
+`the_clamps_compile_to_cs_5_1_with_the_expected_bindings`,
+`the_clamps_avoid_indexed_groupshared_stores`,
+`an_indexed_groupshared_store_fails_on_wine`) check both shaders with the
+compiler on the machine, their bytecode model and registers, and reproduce
+the old E5017 failure.
+
+### Indirect execution path
+
+`list.rs`'s `execute_indirect` is the title's `ExecuteIndirect` entry. It
+reads the signature layout (`crate::signature::layout`), which must name one
+argument: draw (0), indexed draw (1), dispatch (2), mesh dispatch (10); the
+console's single-pass dispatch (105) runs as a dispatch. It checks that the
+argument buffer and the optional count buffer lie in title buffers, maps
+the request to `draw::HostState::execute_indirect` and counts it
+(`indirect::stats`). A request that does not run is counted with a
+`Reason` (`signature`, `range`, `pipeline`, `clamp`, `prepare`, `other`)
+and logged once per signature (`indirect execution dropped (first time for
+this signature)`).
+
+`HostState::execute_indirect(kind, stride, max, arguments, count)`:
+
+1. The bound pipeline must be a host pipeline that matches the kind
+   (graphics for draws, compute for dispatches, mesh for mesh dispatches).
+   Skipped pipelines and switched-off builder pipelines are rejected before
+   the clamp.
+2. The argument copy is `stride * max(1)` bytes at `arguments`, and the
+   count buffer, if given, 4 bytes at `count`; the count bounds the records
+   in the clamp shader. `draw::host_signature(kind, stride)` makes and
+   caches a command signature per `(kind, stride)` with no root arguments,
+   so a signature never changes root state.
+3. Records are clamped on the GPU before they run:
+   - one execution, or any execution with a count buffer or `max != 1`:
+     `indirect::bound` clamps `max` records into the list's scratch buffer
+     at offset 0;
+   - one record without a count buffer (`max == 1`): `open_batch` places up
+     to 256 jobs (4 sources, 32 bytes a slot) in a batch clamp ahead of the
+     executions that fill its table, or a `Window` clamps the records a
+     title buffer walks in one pass ahead for draws by pipelines that store
+     to no buffer (`bound_ahead`).
+   The scratch buffer is `HostList::indirect_scratch`, reused across
+   executions and submissions; it stays in `INDIRECT_ARGUMENT` until the
+   next clamp moves it back to `UNORDERED_ACCESS`. The arguments' host copy
+   is refreshed before the clamp so the GPU reads what earlier dispatches
+   wrote. A clamp failure (`validate_layout` fails, or no pipeline) rejects
+   the request (`Reason::Clamp`); unclamped arguments are never executed.
+4. After the clamp, the execution's own prepare or bind runs and
+   `ExecuteIndirect` is recorded with the scratch buffer, the count buffer
+   and offset, followed by `list.count_command()`.
+
+Barriers, per clamp (a single record, a window, or a batch of jobs):
+
+- before the clamp dispatch, a UAV barrier and the scratch buffer's
+  transition to `UNORDERED_ACCESS` order earlier shader writes (the title's
+  argument and count passes) before the clamp reads;
+- after it, a UAV barrier and the transition to `INDIRECT_ARGUMENT` order
+  the clamp's writes before the indirect execution reads. The batch clamp
+  omits the second UAV barrier: only the records must be visible, and the
+  transition orders them.
+
+Moving the scratch buffer out of `INDIRECT_ARGUMENT` also orders the next
+clamp's writes after every earlier execution's reads of it; nothing else
+writes it. Execution-to-execution ordering is the command list's own. The
+scratch buffer, host copies and clamp resources stay alive through the
+list. No global synchronisation is added: the host never waits on the
+list's GPU work.
+
+Diagnostics (`indirect::stats`): atomic counters for requests, validated
+executions, records given to clamps, executions by path (single, windowed,
+batched; `individual` includes the windowed subset), submitted draws and
+dispatches, drops by reason, and clamp build failures. `records clamped`
+counts the records a clamp was asked to clamp (a count buffer can leave
+some inactive), and a batch job is counted when it is placed, even if its
+execution later fails. There is no separate counter for a clamp dispatch
+recorded, a clamp completed, or a GPU execution failure: the host does not
+wait on GPU work and cannot see them. `host::Meter::frame` logs one line a
+second while there are requests:
+
+    indirect executions: <n> requests, <n> validated, <n> records clamped; <n> individual (<n> windowed), <n> batched, <n> submitted (<n> draws, <n> dispatches; recorded in lists, not GPU completions); <n> dropped (<reasons>); <n> clamp shader failures
+
+A submitted execution is never counted as a GPU completion: the host does
+not wait for a list's GPU work, so it cannot see one. Completion is shown
+only by tests, which wait on a fence and read back what the executed
+dispatches wrote.
+
+Test workers under Wine: `vkd3d-shader` 1.18 has no `Interlocked*` methods
+on `RWByteAddressBuffer` and embeds no `[RootSignature]` (warning W5302, no
+RTS0 chunk), so `compile_cs` builds the worker's root signature in code
+from its `RS` string when the compiled blob has none, and workers use
+structured-buffer atomics at fixed words. On D3DMetal under Wine, atomics
+to dynamically indexed structured-buffer elements lose every fifth group
+(a plain `Dispatch` loses them the same way), so the wide-dispatch worker
+marks each group with a raw byte store and keeps totals in the structured
+buffer's fixed words. A worker whose root signature uses a static sampler
+or another term `worker_root` does not parse is refused (and would stay
+ignored under Wine). The other ignored worker tests stay `#[ignore]`d as
+at HEAD: card measurements (`raw_loads_past_views`,
+`descriptors_written_under_readers`, `new_blocks_under_readers`, ...),
+WARP-only checks, and `host_list_budget_starts_empty_at_each_submission`
+(its budget expectation fails on this branch at HEAD).
+
+Measured on the D3DMetal device under Wine (`measure_indirect_paths` and
+`batch_costs`, ignored by default): 256 single-record indirect dispatches
+record in 1.33 ms with one clamp each and 1.35 ms batched, but submit and
+wait take 3.48 ms against 1.03 ms (4.81 ms against 2.38 ms in total). At
+2,355 dispatches, one clamp each takes 9.11 ms of GPU time, a batch every
+48 executions 3.02 ms, every 5 executions 4.32 ms and every execution
+10.67 ms (worse than none). The existing batching heuristics stay as they
+are.
+
+Limits: production has no GPU completion counter (a rejected execution is
+counted with its reason; a GPU fault is not told apart from a hang), no
+clamp-completed counter and no GPU execution failure counter. The device
+tests call the clamp functions and `ExecuteIndirect` directly; the title
+entry points (`list::execute_indirect` and `draw::HostState::
+execute_indirect`) are covered by the stats test and code review, not by an
+end-to-end test through a title signature stub. In-game validation is
+incomplete: the title under Wine reached its account picker at 30 fps (13
+draws a frame, `indirect=0`), not the world scene of the earlier failing
+log (`frames=27 ... draws=3 dropped=230 indirect=239`, where `indirect=`
+counts dropped indirect executions).

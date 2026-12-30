@@ -1862,12 +1862,18 @@ pub(crate) fn texture_filled() -> u64 {
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     const WITHOUT_BUDGET: u64 = 4 << 30;
     let filled = texture_filled();
+    // Cache dropped first (larp-more-better's card memory classes): while RAM
+    // is short or the card is near its target, the queue keeps what it has.
+    let deny = crate::cardmem::deny_new_copies(memory);
     if let Some(limit) = texture_limit() {
-        return filled < limit;
+        return filled < limit && !deny;
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
     if filled < floor {
         return true;
+    }
+    if deny {
+        return false;
     }
     match memory {
         // What is kept for card copies of title buffers not made yet
@@ -2846,6 +2852,15 @@ pub(crate) fn census() -> [u64; 10] {
 #[cfg(windows)]
 pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// For the card memory line ([`crate::cardmem::report`]): host textures
+/// alive, the bytes the host gives them, and the bytes of host copies of
+/// textures the title fills (the queue).
+#[cfg(windows)]
+pub(crate) fn host_texture_account() -> [u64; 3] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [HOST_TEXTURES[0].load(Relaxed), HOST_TEXTURES[1].load(Relaxed), KINDS[1].load(Relaxed)]
+}
 
 /// The bytes the host allocates for `texture`.
 #[cfg(windows)]

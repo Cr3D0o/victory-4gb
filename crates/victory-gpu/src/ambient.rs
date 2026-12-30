@@ -324,7 +324,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=13, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -334,14 +334,42 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float first_only;
-    float jump;
+    float jump; uint slices;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
-// CELLS + 1 on where they are.
-RWStructuredBuffer<float4> cells : register(u1);
-// Three a point: red, green and blue, each a mean and a direction.
-RWStructuredBuffer<float4> points : register(u2);
+// CELLS + 1 on where they are. Points: three a point, red, green and blue,
+// each a mean and a direction. Both are four words a cell or a point, written
+// through InterlockedExchange: Wine's compiler stores to structured buffers
+// only through atomic exchanges, and its RWByteAddressBuffer stores but does
+// not load. Its compiler also lacks GetDimensions on RW textures: the image
+// sizes come in Set (`width`, `height`, `slices`).
+RWStructuredBuffer<uint> cells : register(u1);
+RWStructuredBuffer<uint> points : register(u2);
+float4 cell(uint i) {
+    uint at = i * 4;
+    return float4(asfloat(cells[at]), asfloat(cells[at + 1]), asfloat(cells[at + 2]), asfloat(cells[at + 3]));
+}
+void put_cell(uint i, float4 v) {
+    uint at = i * 4;
+    uint was;
+    InterlockedExchange(cells[at], asuint(v.x), was);
+    InterlockedExchange(cells[at + 1], asuint(v.y), was);
+    InterlockedExchange(cells[at + 2], asuint(v.z), was);
+    InterlockedExchange(cells[at + 3], asuint(v.w), was);
+}
+float4 get_point(uint i) {
+    uint at = i * 4;
+    return float4(asfloat(points[at]), asfloat(points[at + 1]), asfloat(points[at + 2]), asfloat(points[at + 3]));
+}
+void put_point(uint i, float4 v) {
+    uint at = i * 4;
+    uint was;
+    InterlockedExchange(points[at], asuint(v.x), was);
+    InterlockedExchange(points[at + 1], asuint(v.y), was);
+    InterlockedExchange(points[at + 2], asuint(v.z), was);
+    InterlockedExchange(points[at + 3], asuint(v.w), was);
+}
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
@@ -357,11 +385,9 @@ RWTexture2D<float3> radiance : register(u0);
 [RootSignature(RS)]
 [numthreads(8, 4, 1)]
 void keep(uint3 at : SV_DispatchThreadID) {
-    uint w, h;
-    radiance.GetDimensions(w, h);
     float3 sum = 0;
     for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
-        uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
+        uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(width, height) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         // NaN or infinity: every exponent bit set (no `isnan`/`isinf`, which
         // Wine's compiler lacks).
@@ -369,20 +395,20 @@ void keep(uint3 at : SV_DispatchThreadID) {
         // Lamps and glints count, but not for everything.
         sum += c / max(1.0, dot(c, LUMA) / 20.0);
     }
-    cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+    put_cell(at.y * CX + at.x, float4(sum / 25.0, 1.0));
 }
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void mean() {
     float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
-    float4 was = cells[CELLS];
+    for (uint i = 0; i < CELLS; i++) sum += cell(i).rgb;
+    float4 was = cell(CELLS);
     float3 now = sum / CELLS;
     // (`jump` > 0: a change of more than that factor either way is
     // followed at once, as a new room is.)
     float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
     float share = (jump > 0.0 && max(a / b, b / a) > jump) ? 1.0 : follow;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, share) : now, 1.0);
+    put_cell(CELLS, float4(was.a > 0.0 ? lerp(was.rgb, now, share) : now, 1.0));
 }
 #endif
 
@@ -392,7 +418,7 @@ void mean() {
 void place(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
-    cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
+    put_cell(CELLS + 1 + at.y * CX + at.x, float4(p, p.z * p.z));
 }
 #endif
 
@@ -401,6 +427,8 @@ void place(uint3 at : SV_DispatchThreadID) {
 // Each 16 x 2 group covers a full tile of points. All lanes visit all
 // 64 x 36 cells, in order, sharing one pair of loads per cell. No tail,
 // no early return: every lane must reach both barriers in each iteration.
+// (Wine's compiler stores nothing to groupshared arrays: there the pass is
+// the one below, without SHARE.)
 #define TILE 32
 groupshared float4 shared_where[TILE];
 groupshared float3 shared_light[TILE];
@@ -419,16 +447,16 @@ void gather(uint3 at : SV_DispatchThreadID) {
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
 #ifdef SHARE
     [loop] for (uint tile = 0; tile < CELLS; tile += TILE) {
-        shared_where[local] = cells[CELLS + 1 + tile + local];
-        shared_light[local] = cells[tile + local].rgb;
+        shared_where[local] = cell(CELLS + 1 + tile + local);
+        shared_light[local] = cell(tile + local).rgb;
         GroupMemoryBarrierWithGroupSync();
         [loop] for (uint i = 0; i < TILE; i++) {
         float4 c = shared_where[i];
         float3 L = shared_light[i];
 #else
     for (uint i = 0; i < CELLS; i++) {
-        float4 c = cells[CELLS + 1 + i];
-        float3 L = cells[i].rgb;
+        float4 c = cell(CELLS + 1 + i);
+        float3 L = cell(i).rgb;
 #endif
         float3 d = c.xyz - p;
         float dd = dot(d, d);
@@ -449,9 +477,9 @@ void gather(uint3 at : SV_DispatchThreadID) {
     light /= whole;
     toward /= whole;
     uint at0 = (at.y * PX + at.x) * 3;
-    points[at0] = float4(red / whole - light.r * toward, light.r);
-    points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
-    points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+    put_point(at0, float4(red / whole - light.r * toward, light.r));
+    put_point(at0 + 1, float4(green / whole - light.g * toward, light.g));
+    put_point(at0 + 2, float4(blue / whole - light.b * toward, light.b));
 }
 #endif
 
@@ -463,14 +491,14 @@ RWTexture3D<float3> scattered : register(u0);
 [RootSignature(RS)]
 [numthreads(8, 8, 2)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
-    uint w, h, d;
-    scattered.GetDimensions(w, h, d);
+    uint w = width, h = height, d = slices;
     if (at.x >= w || at.y >= h || at.z >= d) return;
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
-    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    float4 p0 = get_point(at0), p1 = get_point(at0 + 1), p2 = get_point(at0 + 2);
+    float3 seen_there = float3(p0.w, p1.w, p2.w);
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    float cap = air * lerp(dot(cell(CELLS).rgb, LUMA), dot(seen_there, LUMA), far);
     float3 c = scattered[at];
     // A NaN or infinity in the air is summed along every view ray through
     // it: black or white patches floating in the room (tested as in `keep`).
@@ -487,13 +515,12 @@ RWTexture2D<float4> marched : register(u0);
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void clear_march(uint3 at : SV_DispatchThreadID) {
-    uint w, h;
-    marched.GetDimensions(w, h);
+    uint w = width, h = height;
     if (at.x >= w || at.y >= h) return;
     float4 c = marched[at.xy];
     // (NaN or infinity: tested as in `keep`.)
     if (any((asuint(c.rgb) & 0x7f800000u) == 0x7f800000u)) { marched[at.xy] = float4(0.0, 0.0, 0.0, c.a); return; }
-    float cap = air * dot(cells[CELLS].rgb, LUMA);
+    float cap = air * dot(cell(CELLS).rgb, LUMA);
     float has = dot(c.rgb, LUMA);
     if (has > cap) marched[at.xy] = float4(c.rgb * (cap / has), c.a);
 }
@@ -525,10 +552,9 @@ RWTexture2DArray<uint> filled : register(u0);
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void fill(uint3 at : SV_DispatchThreadID) {
-    uint w, h, n;
-    filled.GetDimensions(w, h, n);
+    uint w = width, h = height, n = slices;
     if (at.x >= w || at.y >= h || at.z >= n) return;
-    float3 c = constant > 0.0 ? float3(1.0, 0.98, 0.94) * constant : cells[CELLS].rgb * level;
+    float3 c = constant > 0.0 ? float3(1.0, 0.98, 0.94) * constant : cell(CELLS).rgb * level;
     filled[at] = (first_only > 0.0 && at.z > 0) ? 0u : pack(c);
 }
 #endif
@@ -584,15 +610,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
         float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
         uint at0 = (q.y * PX + q.x) * 3;
-        sr += w * points[at0];
-        sg += w * points[at0 + 1];
-        sb += w * points[at0 + 2];
+        sr += w * get_point(at0);
+        sg += w * get_point(at0 + 1);
+        sb += w * get_point(at0 + 2);
         sum += w;
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    found = lerp(found, cell(CELLS).rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
@@ -604,7 +630,21 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #endif
 "#;
 
-/// Bytes of the cells' buffer and of the points'.
+/// The shader's `Set` cbuffer as 32-bit root constants ([`SOURCE`]): how
+/// many words it has, and where the host fills the image sizes in them (Wine's
+/// compiler cannot ask a RW texture for its size).
+const SET_WORDS: u32 = 14;
+const SET_WIDTH: usize = 6;
+const SET_HEIGHT: usize = 7;
+const SET_FOLLOW: usize = 8;
+const SET_MOST: usize = 9;
+const SET_AIR: usize = 10;
+const SET_FIRST_ONLY: usize = 11;
+const SET_JUMP: usize = 12;
+const SET_SLICES: usize = 13;
+
+/// Bytes of the cells' buffer and of the points'. (Each cell and each point
+/// is four words of them: `i * 4 + 0..3` in [`SOURCE`].)
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
@@ -655,7 +695,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
                 root = Some(crate::rootsig::make(
                     device,
                     &[
-                        Param::Constants { register: 0, count: 13 },
+                        Param::Constants { register: 0, count: SET_WORDS },
                         Param::SrvTable { register: 0, count: 1, visibility: D3D12_SHADER_VISIBILITY_ALL },
                         Param::UavTable { register: 0, count: 1 },
                         Param::Uav(1),
@@ -793,27 +833,29 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 13];
+    let mut words = [0u32; SET_WORDS as usize];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
-    words[6] = views.size[0];
-    words[7] = views.size[1];
+    words[SET_WIDTH] = views.size[0];
+    words[SET_HEIGHT] = views.size[1];
+    words[SET_SLICES] = views.slices;
     // (The mean alone reads these two; the clock is asked at a keeping only.)
     if role == Role::Radiance {
-        words[8] = follow(frame_ms()).to_bits();
-        words[12] = settle().map_or(0.0, |[_, jump]| jump).to_bits();
+        words[SET_FOLLOW] = follow(frame_ms()).to_bits();
+        words[SET_JUMP] = settle().map_or(0.0, |[_, jump]| jump).to_bits();
     }
-    words[9] = most().to_bits();
-    words[10] = air().to_bits();
+    words[SET_MOST] = most().to_bits();
+    words[SET_AIR] = air().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
     unsafe {
         uav_barrier(l);
+        list.count_command();
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, SET_WORDS, words.as_ptr().cast(), 0);
         if let Some(depth) = views.depth {
             l.SetComputeRootDescriptorTable(1, depth);
         }
@@ -823,6 +865,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
+            list.count_command();
             uav_barrier(l);
         };
         match role {
@@ -918,10 +961,13 @@ pub(crate) fn fill(list: &HostList, image: This, first_only: bool) -> bool {
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % FILL_VIEWS;
-    let mut words = [0u32; 12];
+    let mut words = [0u32; SET_WORDS as usize];
     words[0] = level.to_bits();
     words[1] = constant.to_bits();
-    words[11] = f32::from(u8::from(first_only)).to_bits();
+    words[SET_WIDTH] = d.Width as u32;
+    words[SET_HEIGHT] = d.Height;
+    words[SET_FIRST_ONLY] = f32::from(u8::from(first_only)).to_bits();
+    words[SET_SLICES] = layers;
     let l = &list.list;
     // SAFETY: an open list; a slot of our heap; a live texture the list
     // keeps, in the unordered-access state; buffers the list keeps.
@@ -935,14 +981,16 @@ pub(crate) fn fill(list: &HostList, image: This, first_only: bool) -> bool {
         host.device.CreateUnorderedAccessView(texture, None::<&ID3D12Resource>, Some(&view), cpu);
         l.SetDescriptorHeaps(&[Some(views.clone())]);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, SET_WORDS, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(2, gpu);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
         l.SetPipelineState(if volume { deep } else { flat });
         l.Dispatch((d.Width as u32).div_ceil(8), d.Height.div_ceil(8), layers);
+        list.count_command();
     }
     uav_barrier(l);
+    list.count_command();
     crate::list::ensure_state(list, image, READ);
     #[cfg(feature = "diagnostics")]
     {
@@ -1004,25 +1052,30 @@ pub(crate) fn clear_march(list: &HostList, image: This) -> bool {
     list.settle(&copy, WRITTEN);
     list.keep(&pass.cells);
     list.keep(&pass.points);
-    let mut words = [0u32; 11];
-    words[10] = march().to_bits();
+    let mut words = [0u32; SET_WORDS as usize];
+    words[SET_WIDTH] = d.Width as u32;
+    words[SET_HEIGHT] = d.Height;
+    words[SET_AIR] = march().to_bits();
     let l = &list.list;
     // (The title's gathers before it wrote the image through other views.)
     uav_barrier(l);
+    list.count_command();
     // SAFETY: an open list; the list's texture state holds this exact copy
     // and its immutable heap until reset; buffers the list keeps.
     unsafe {
         let gpu = views.GetGPUDescriptorHandleForHeapStart();
         l.SetDescriptorHeaps(&[Some(views.clone())]);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 11, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, SET_WORDS, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(2, gpu);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
         l.SetPipelineState(clamp);
         l.Dispatch((d.Width as u32).div_ceil(8), d.Height.div_ceil(8), 1);
+        list.count_command();
     }
     uav_barrier(l);
+    list.count_command();
     list.settle(&copy, READ);
     #[cfg(feature = "diagnostics")]
     {
@@ -1152,8 +1205,36 @@ mod tests {
         for exact in ["#define CX 64", "#define CY 36", "#define PX 160", "#define PY 90", "#define TILE 32"] {
             assert!(SOURCE.lines().any(|l| l == exact), "{exact}");
         }
-        crate::host::compile(&format!("#define GATHER\n#define SHARE\n{SOURCE}"), s!("gather"), s!("cs_5_1"))
-            .expect("the tiled gather");
+        // The tiled gather is optional: Wine's compiler (vkd3d-shader) stores
+        // nothing to groupshared arrays, and make() then uses the plain one.
+        match crate::host::compile(&format!("#define GATHER\n#define SHARE\n{SOURCE}"), s!("gather"), s!("cs_5_1")) {
+            Ok(_) => {}
+            Err(e) if e.code() == windows::Win32::Foundation::E_NOTIMPL => {}
+            Err(e) => panic!("the tiled gather: {e:?}"),
+        }
+        // Every other pass, alone: a pass that does not compile is missing
+        // from the stand-in.
+        let part = |defines: &str, entry: &str| {
+            let entry = std::ffi::CString::new(entry).unwrap();
+            crate::host::compile(
+                &format!("{defines}\n{SOURCE}"),
+                windows::core::PCSTR(entry.as_ptr().cast()),
+                s!("cs_5_1"),
+            )
+        };
+        for (defines, entry) in [
+            ("#define KEEP", "keep"),
+            ("#define KEEP", "mean"),
+            ("#define PLACE", "place"),
+            ("#define GATHER", "gather"),
+            ("#define RAISE", "raise"),
+            ("#define AIR", "clear_air"),
+            ("#define MARCH", "clear_march"),
+            ("#define FILL", "fill"),
+            ("#define FILL\n#define VOLUME", "fill"),
+        ] {
+            part(defines, entry).unwrap_or_else(|e| panic!("{defines} {entry}: {e:?}"));
+        }
         let Some(host) = host() else {
             return;
         };

@@ -816,6 +816,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             };
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
+            list.count_command();
         }
     }
     0
@@ -830,6 +831,7 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
+        list.count_command();
     }
 }
 
@@ -977,6 +979,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             } else {
                 // SAFETY: an open list and live textures.
                 unsafe { list.list.CopyResource(to, from) };
+                list.count_command();
             }
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
@@ -1022,6 +1025,7 @@ fn copy_levels(
         // SAFETY: an open list and live textures; both subresources exist
         // and have the title level's size.
         unsafe { list.list.CopyTextureRegion(&location(to, d), 0, 0, 0, &location(from, s), None) };
+        list.count_command();
     }
 }
 
@@ -1261,6 +1265,7 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        list.count_command();
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1328,6 +1333,7 @@ fn read_back(
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
+    list.count_command();
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
 }
@@ -1410,6 +1416,7 @@ extern "system" fn resolve(
                 );
             }
         }
+        list.count_command();
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_sub, src, src_sub, format);
@@ -1461,8 +1468,10 @@ extern "system" fn clear_rtv(
                     State(before as i32),
                     State(RENDER_TARGET as i32),
                 )]);
+                list.count_command();
             }
             list.list.ClearRenderTargetView(rtv, color, rects);
+            list.count_command();
         }
     }
     #[cfg(not(windows))]
@@ -1511,6 +1520,7 @@ extern "system" fn clear_dsv(
             list.list
                 .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
         };
+        list.count_command();
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
@@ -1663,6 +1673,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
             unsafe { list.list.ResourceBarrier(&[barrier]) };
+            list.count_command();
         }
     }
     let _ = (this, flags, control, address, size);
@@ -1970,15 +1981,20 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    use crate::indirect::stats::Reason;
     count_draw();
-    let Some((stride, args)) = crate::signature::layout(signature) else {
-        return;
-    };
+    crate::indirect::stats::request();
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    let Some((stride, args)) = crate::signature::layout(signature) else {
+        // Not one of the title signatures the host knows the layout of.
+        crate::indirect::stats::reject(Reason::Signature);
+        indirect_dropped(signature, 0, &[], max, address, count);
+        return;
+    };
     let mut ran = false;
     #[cfg(windows)]
-    if let ([[kind, ..]], Some(address)) = (args, address)
+    let reason = if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
         const DISPATCH: u32 = 2;
@@ -1987,17 +2003,38 @@ extern "system" fn execute_indirect(
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
+        // Dropped on the host: it counted why (`crate::draw`).
+        None
     } else {
-        #[cfg(all(windows, feature = "diagnostics"))]
+        #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
             address.is_some(),
             count.is_null() || counter.is_some()
         ));
+        Some(if matches!(args, [[_, ..]]) { Reason::Range } else { Reason::Signature })
+    };
+    #[cfg(not(windows))]
+    let reason = Some(Reason::Other);
+    if let Some(reason) = reason {
+        crate::indirect::stats::reject(reason);
     }
     if ran {
         return;
     }
+    indirect_dropped(signature, stride, args, max, address, count);
+}
+
+/// Counts an `ExecuteIndirect` that did not run, and logs it once for each
+/// signature (throttled: a dropped signature is told once).
+fn indirect_dropped(
+    signature: This,
+    stride: u32,
+    args: &[[u32; 4]],
+    max: u32,
+    address: Option<u64>,
+    count: This,
+) {
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -2238,6 +2275,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
+        list.count_command();
     }
     #[cfg(not(windows))]
     let _ = (this, count);

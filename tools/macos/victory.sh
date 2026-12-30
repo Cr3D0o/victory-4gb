@@ -344,6 +344,167 @@ wide_lists() {
 if [ "${1:-}" = run ]; then
     (cd "$ROOT" && wide_lists "$@")
 fi
+
+# Compile first, if asked: after Play, ask whether to translate the title's
+# shaders, make its GPU pipelines and map its Xbox functions before the game
+# starts, so that it does not compile them in play. VICTORY_PRECOMPILE is
+# ask (the default), always or never; "Don't ask again" writes the file in
+# VICTORY_PRECOMPILE_FILE. The three steps run outside the game, under the
+# built victory.exe: `interpret` (the external function table), `shaders`
+# (into the shader cache) and `warm --used` (host pipelines earlier runs
+# drew with). The log goes to VICTORY_PRECOMPILE_LOG (default
+# target/macos-precompile.log).
+runtime_exe="$target_dir/$TARGET/release/victory.exe"
+precompile_notify() {
+    [ -x /usr/bin/osascript ] || return 0
+    /usr/bin/osascript -e "display notification \"$1\" with title \"VIctory — GTA VI\"" >/dev/null 2>&1 || true
+}
+# compile_dialog_bin builds the themed compile dialog (tools/macos/
+# compile-dialog.swift) into target/macos-tools when it is missing or stale
+# and prints its path; it prints nothing when swiftc is not there, and the
+# caller falls back to the system dialog and notification.
+compile_dialog_bin() {
+    src="$ROOT/tools/macos/compile-dialog.swift"
+    bin="$target_dir/macos-tools/compile-dialog"
+    [ -f "$src" ] || return 0
+    if [ ! -x "$bin" ] || [ "$src" -nt "$bin" ]; then
+        swiftc=$(command -v swiftc 2>/dev/null || true)
+        [ -n "$swiftc" ] || return 0
+        mkdir -p "$(dirname "$bin")" 2>/dev/null || return 0
+        tmp="$bin.$$"
+        if "$swiftc" -O -o "$tmp" "$src" >/dev/null 2>&1; then
+            mv -f "$tmp" "$bin" || return 0
+        else
+            rm -f "$tmp"
+            return 0
+        fi
+    fi
+    printf '%s\n' "$bin"
+}
+precompile_first() {
+    exe="$1"
+    # A Windows path has backslashes; POSIX dirname knows only "/".
+    case "$exe" in
+        *\\*) dir=${exe%\\*} ;;
+        *) dir=$(dirname "$exe") ;;
+    esac
+    log="${VICTORY_PRECOMPILE_LOG:-$ROOT/target/macos-precompile.log}"
+    mkdir -p "$(dirname "$log")"
+    : > "$log"
+    if [ -z "${VICTORY_CACHE_DIR:-}" ]; then
+        elvora_cache=$(ls -td "$HOME"/Library/Caches/Elvora/Victory/*/*/cache 2>/dev/null | head -n 1)
+        if [ -n "$elvora_cache" ]; then
+            export VICTORY_CACHE_DIR="Z:$(printf '%s' "$elvora_cache" | tr '/' '\\')"
+        fi
+    fi
+    echo "precompile: starting (log: $log)" >&2
+    # The dialog shows the steps in Elvora's theme, with a loading bar for
+    # the shaders; it ends at the "[precompile] finished" line below, or when
+    # this script is gone. Without the helper, a notification says when the
+    # compile starts and ends.
+    bin=$(compile_dialog_bin)
+    if [ -n "$bin" ]; then
+        "$bin" progress "$log" "$$" 2>/dev/null &
+    else
+        precompile_notify "Compiling before play: shaders and Xbox functions…"
+    fi
+    # A step that fails is logged and named; the game starts all the same.
+    {
+        echo "[precompile] interpret $exe"
+        "$WINE" "$runtime_exe" interpret "$exe" || echo "[precompile] interpret failed"
+        echo "[precompile] shaders $dir"
+        "$WINE" "$runtime_exe" shaders "$dir" || echo "[precompile] shaders failed"
+        echo "[precompile] warm --used"
+        "$WINE" "$runtime_exe" warm --used || echo "[precompile] warm failed"
+        echo "[precompile] finished"
+    } >> "$log" 2>&1
+    summary=$(awk '
+        /^[0-9]+ functions mapped from / { f = $0; sub(/:.*/, "", f) }
+        /shaders in the cache, [0-9]+ do not translate/ { s = $0 }
+        /pipelines known/ { w = $0; sub(/, [0-9]+ processes$/, "", w); sub(/^[0-9]+ pipelines known, /, "", w) }
+        /^[0-9]+ made in [0-9]+ s/ { m = $0; sub(/; ms each.*/, "", m); sub(/ \([0-9]+ have no host pipeline, [0-9]+ ended their process\)/, "", m) }
+        /^\[precompile\] [a-z]+ failed/ { x = x (x ? " " : "") $0 }
+        END {
+            out = f
+            if (s != "") out = out (out ? "; " : "") s
+            if (w != "") out = out (out ? "; " : "") "pipelines: " w
+            if (m != "") out = out (out ? "; " : "") m
+            if (x != "") out = out (out ? "; " : "") x
+            print out
+        }
+    ' "$log" 2>/dev/null || true)
+    echo "precompile: done: ${summary:-nothing reported} (log: $log)" >&2
+    if [ -z "$bin" ]; then
+        precompile_notify "Compile finished: ${summary:-see the log}"
+    fi
+}
+if [ "${1:-}" = run ] && [ "${VICTORY_PRECOMPILE:-ask}" != never ]; then
+    # The title exe: after --execute, or the first plain argument after `run`.
+    precompile_exe=
+    expect=
+    first=1
+    for arg do
+        if [ "$first" = 1 ]; then first=; continue; fi
+        if [ -n "$expect" ]; then
+            if [ "$expect" = exe ]; then precompile_exe="$arg"; break; fi
+            expect=; continue
+        fi
+        case "$arg" in
+            --execute) expect=exe ;;
+            --execute=*) precompile_exe=${arg#--execute=}; break ;;
+            --unimplemented|--console) expect=value ;;
+            -*) ;;
+            *) precompile_exe="$arg"; break ;;
+        esac
+    done
+    case "$precompile_exe" in
+        ''|--*) precompile_exe= ;;
+        /*) precompile_exe="Z:$(printf '%s' "$precompile_exe" | tr '/' '\\')" ;;
+    esac
+    ask="${VICTORY_PRECOMPILE:-ask}"
+    never="${VICTORY_PRECOMPILE_FILE:-$HOME/Library/Caches/victory-macos/precompile-never}"
+    answer="$ask"
+    if [ "$ask" = ask ]; then
+        if [ -f "$never" ] || [ -z "$precompile_exe" ]; then
+            answer=never
+        else
+            # The themed prompt (tools/macos/compile-dialog.swift) first; the
+            # system dialog when the helper cannot be built.
+            answer=
+            bin=$(compile_dialog_bin)
+            if [ -n "$bin" ]; then
+                answer=$("$bin" ask 2>/dev/null || true)
+            fi
+            case "$answer" in
+                "Compile first"|"Don't ask again"|"Play now") ;;
+                *)
+                    answer=
+                    if [ -x /usr/bin/osascript ]; then
+                        answer=$(/usr/bin/osascript <<'APPLESCRIPT' 2>/dev/null || true
+set msg to "Compile before play?" & return & return & "Compile first waits a few minutes: it translates the game's shaders into the cache and maps its Xbox functions ahead of time, so the game has less work while you play."
+try
+    set r to display dialog msg buttons {"Don't ask again", "Compile first", "Play now"} default button "Compile first" cancel button "Play now" with title "VIctory — GTA VI" with icon note giving up after 120
+    if gave up of r then return "Play now"
+    return button returned of r
+on error number -128
+    return "Play now"
+end try
+APPLESCRIPT
+)
+                    fi
+                    ;;
+            esac
+        fi
+        case "$answer" in
+            "Compile first") ;;
+            "Don't ask again") mkdir -p "$(dirname "$never")" && : > "$never" ;;
+            *) answer=never ;;
+        esac
+    fi
+    case "$answer" in
+        "Compile first"|always) precompile_first "$precompile_exe" ;;
+    esac
+fi
 # Keep the Mac and its display awake while VIctory runs. Runs left alone
 # stopped on the loading artwork at 0.8 fps, and a --cache pre-build paused
 # for about 16 minutes, while the same builds went on with someone at the Mac

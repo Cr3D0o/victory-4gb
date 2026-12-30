@@ -42,6 +42,201 @@ use crate::host::{HostList, host, transition};
 
 pub(crate) mod batch;
 
+/// Counters of the indirect execution path since the last [`stats::take`], and
+/// the reasons an execution did not run, for the once-a-second log
+/// (`crate::host`'s `Meter`).
+///
+/// Each stage is counted apart and only when it happens: a request when
+/// `ExecuteIndirect` reaches the host; `validated` when its signature, kind,
+/// pipeline and argument range are accepted; `clamped` for the records given
+/// to a clamp pass (a count buffer may run fewer); `submitted` when the
+/// execution is recorded into a list. Nothing here is a GPU completion: the
+/// host does not wait on a list's GPU work, so a submitted command is never
+/// counted as run. Tests wait on the fence and read the results back.
+pub(crate) mod stats {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// Why an `ExecuteIndirect` did not run on the host.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Reason {
+        /// No known layout, not one argument, or no host command signature.
+        Signature,
+        /// Arguments or count outside title buffers, misaligned, or a size
+        /// over 32 bits.
+        Range,
+        /// No host pipeline for the bound state, or a kind it does not match.
+        Pipeline,
+        /// No argument clamp, or the record could not be bounded.
+        Clamp,
+        /// Binding the pipeline or its views failed.
+        Prepare,
+        /// Switched off or skipped on purpose.
+        Other,
+    }
+
+    impl Reason {
+        pub(crate) const ALL: [Reason; 6] = [
+            Reason::Signature,
+            Reason::Range,
+            Reason::Pipeline,
+            Reason::Clamp,
+            Reason::Prepare,
+            Reason::Other,
+        ];
+
+        pub(crate) fn name(self) -> &'static str {
+            match self {
+                Reason::Signature => "signature",
+                Reason::Range => "range",
+                Reason::Pipeline => "pipeline",
+                Reason::Clamp => "clamp",
+                Reason::Prepare => "prepare",
+                Reason::Other => "other",
+            }
+        }
+
+        fn at(self) -> usize {
+            Self::ALL.iter().position(|r| *r == self).unwrap_or(0)
+        }
+    }
+
+    /// Which path recorded an execution that was submitted.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Path {
+        /// Its own clamp (one execution, or a count buffer).
+        Single,
+        /// A read of records clamped ahead in a window (`crate::draw`).
+        Window,
+        /// From a batch of records clamped together (`batch`).
+        Batched,
+    }
+
+    static REQUESTS: AtomicU64 = AtomicU64::new(0);
+    static VALIDATED: AtomicU64 = AtomicU64::new(0);
+    static CLAMPED: AtomicU64 = AtomicU64::new(0);
+    static INDIVIDUAL: AtomicU64 = AtomicU64::new(0);
+    static WINDOWED: AtomicU64 = AtomicU64::new(0);
+    static BATCHED: AtomicU64 = AtomicU64::new(0);
+    static SUBMITTED_DRAWS: AtomicU64 = AtomicU64::new(0);
+    static SUBMITTED_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+    static REJECTED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    static SHADER_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+    /// An `ExecuteIndirect` reached the host.
+    pub(crate) fn request() {
+        REQUESTS.fetch_add(1, Relaxed);
+    }
+
+    /// Its signature, kind, pipeline and argument range were accepted.
+    pub(crate) fn validated() {
+        VALIDATED.fetch_add(1, Relaxed);
+    }
+
+    /// `records` records were given to a clamp pass.
+    pub(crate) fn clamped(records: u64) {
+        CLAMPED.fetch_add(records, Relaxed);
+    }
+
+    /// The clamp or batch clamp shader did not build on the host's device.
+    pub(crate) fn shader_failure() {
+        SHADER_FAILURES.fetch_add(1, Relaxed);
+    }
+
+    /// An `ExecuteIndirect` was dropped, for `reason`.
+    pub(crate) fn reject(reason: Reason) {
+        REJECTED[reason.at()].fetch_add(1, Relaxed);
+    }
+
+    /// An execution entered a list: recorded, not yet (and here never counted
+    /// as) completed on the GPU.
+    pub(crate) fn submitted(path: Path, dispatch: bool) {
+        match path {
+            Path::Single => INDIVIDUAL.fetch_add(1, Relaxed),
+            Path::Window => {
+                WINDOWED.fetch_add(1, Relaxed);
+                INDIVIDUAL.fetch_add(1, Relaxed)
+            }
+            Path::Batched => BATCHED.fetch_add(1, Relaxed),
+        };
+        if dispatch {
+            SUBMITTED_DISPATCHES.fetch_add(1, Relaxed);
+        } else {
+            SUBMITTED_DRAWS.fetch_add(1, Relaxed);
+        };
+    }
+
+    /// The counters taken since the last call, and in between.
+    #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+    pub(crate) struct Stats {
+        pub(crate) requests: u64,
+        pub(crate) validated: u64,
+        pub(crate) clamped: u64,
+        pub(crate) individual: u64,
+        pub(crate) windowed: u64,
+        pub(crate) batched: u64,
+        pub(crate) submitted_draws: u64,
+        pub(crate) submitted_dispatches: u64,
+        pub(crate) rejected: [u64; 6],
+        pub(crate) shader_failures: u64,
+    }
+
+    impl Stats {
+        /// Executions dropped, for any reason.
+        pub(crate) fn dropped(&self) -> u64 {
+            self.rejected.iter().sum()
+        }
+
+        /// Executions recorded into lists (not GPU completions).
+        pub(crate) fn submitted(&self) -> u64 {
+            self.submitted_draws + self.submitted_dispatches
+        }
+
+        pub(crate) fn of(&self, reason: Reason) -> u64 {
+            self.rejected[reason.at()]
+        }
+
+        /// One line for the once-a-second log.
+        pub(crate) fn line(&self) -> String {
+            let reasons: Vec<String> = Reason::ALL
+                .iter()
+                .filter(|r| self.of(**r) > 0)
+                .map(|r| format!("{} {}", r.name(), self.of(*r)))
+                .collect();
+            format!(
+                "indirect executions: {} requests, {} validated, {} records clamped; {} individual ({} windowed), {} batched, {} submitted ({} draws, {} dispatches; recorded in lists, not GPU completions); {} dropped ({}); {} clamp shader failures",
+                self.requests,
+                self.validated,
+                self.clamped,
+                self.individual,
+                self.windowed,
+                self.batched,
+                self.submitted(),
+                self.submitted_draws,
+                self.submitted_dispatches,
+                self.dropped(),
+                if reasons.is_empty() { "none".to_owned() } else { reasons.join(", ") },
+                self.shader_failures
+            )
+        }
+    }
+
+    /// The counters since the last call; zero afterwards.
+    pub(crate) fn take() -> Stats {
+        Stats {
+            requests: REQUESTS.swap(0, Relaxed),
+            validated: VALIDATED.swap(0, Relaxed),
+            clamped: CLAMPED.swap(0, Relaxed),
+            individual: INDIVIDUAL.swap(0, Relaxed),
+            windowed: WINDOWED.swap(0, Relaxed),
+            batched: BATCHED.swap(0, Relaxed),
+            submitted_draws: SUBMITTED_DRAWS.swap(0, Relaxed),
+            submitted_dispatches: SUBMITTED_DISPATCHES.swap(0, Relaxed),
+            rejected: std::array::from_fn(|i| REJECTED[i].swap(0, Relaxed)),
+            shader_failures: SHADER_FAILURES.swap(0, Relaxed),
+        }
+    }
+}
+
 const SOURCE: &str = r#"
 cbuffer Record : register(b0) {
     uint kind;
@@ -56,52 +251,31 @@ cbuffer Record : register(b0) {
 };
 ByteAddressBuffer src_args : register(t0);
 ByteAddressBuffer count_buf : register(t1);
-// Written as words: Wine's compiler stores to structured buffers only.
-RWStructuredBuffer<uint> dst_args : register(u0);
+// Written as bytes: Wine's compiler stores through a byte-address buffer
+// (not a structured buffer), and loads not through it.
+RWByteAddressBuffer dst_args : register(u0);
 // The list's work so far (vertex instances, threads): past the budget,
 // records run empty. In words: 0 the budget, 1-4 diagnostics (the old
-// bytes 4, 8, 12, 16).
+// bytes 4, 8, 12, 16). Atomics only: Wine's compiler does not store to
+// structured buffers.
 RWStructuredBuffer<uint> budget : register(u1);
 static const uint BUDGET = 1u << 27;
 // The vertices or indices an instance from which a draw record runs empty.
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-// Each group charges the budget once: the costs of its records go here,
-// one thread charges their sum, saturating as each record would in lane
-// order, and every thread then reads whether its own record fitted. A
-// compare and swap per record, 64 threads racing for one word, cost a
-// round for each record of a window, and in memory the CPU maps (where the
-// budget was, and is with VICTORY_INDIRECT_CARD_BUDGET=0) every atomic
-// crosses the bus on a card of its own.
-groupshared uint costs[64];
-groupshared uint fits[64];
-groupshared uint largest_asked;
-groupshared uint all_asked;
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
-    uint eff_count = records;
-    bool ahead = (has_count & 2u) != 0;
-    if ((has_count & 1u) != 0) {
-        eff_count = min(eff_count, count_buf.Load(count_offset));
-    }
-    // Threads past the records take part in the group's charge (cost 0)
-    // and store nothing.
-    bool active = id.x < eff_count;
-    uint src_at = args_offset + id.x * stride;
-    // In words: strides are multiples of 4.
-    uint dst_at = id.x * (stride / 4);
-    uint cost = 0;
-    uint asked = 0;
-    uint2 draw_counts = uint2(0, 0);
-    uint3 groups = uint3(0, 0, 0);
-    if (gi == 0) {
-        largest_asked = 0;
-        all_asked = 0;
-    }
-    if (active && kind <= 1) {
+// A record as the clamp leaves it: its count and instances (draws) or its
+// groups, in `words`, and in `asked` the groups a mesh record asked for. A
+// group charges the budget once, in lane order, its thread 0 walking its
+// records from this again: Wine's compiler stores nothing to groupshared
+// arrays (nor to structured buffers), so the costs of the records and
+// whether each fitted cannot pass through shared memory.
+uint clamp_record(uint at, bool ahead, out uint3 words, out uint asked) {
+    words = uint3(0, 0, 0);
+    asked = 0;
+    if (kind <= 1) {
         // Draws: vertex or index count, then instances.
-        uint2 want = src_args.Load2(src_at);
+        uint2 want = src_args.Load2(at);
         if (ahead && (want.x > (1u << 24) || want.y > (1u << 24))) {
             want = uint2(0, 0);
         }
@@ -114,43 +288,78 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         uint count = want.x;
         uint instances = min(want.y, (1u << 26) / max(count, 1u));
-        cost = count * instances;
-        draw_counts = uint2(count, instances);
-    } else if (active && kind == 2) {
-        uint3 g = src_args.Load3(src_at);
-        // Up to WIDEST groups in x run as asked (`widest`).
+        words = uint3(count, instances, 0);
+        return count * instances;
+    } else if (kind == 2) {
+        // Dispatches: up to WIDEST groups in x run as asked (`widest`).
+        uint3 g = src_args.Load3(at);
         g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
         // x * y fits 32 bits where it is looked at; the whole count may not.
         if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
             g = uint3(0, 0, 0);
         }
-        cost = g.x * g.y * g.z * 64u;
-        groups = g;
-    } else if (active) {
-        // Mesh dispatches: the console's are one-dimensional.
-        uint3 g = src_args.Load3(src_at);
-        // A record over the most a dispatch runs is a slot the title has
-        // not filled (the title leaves all ones there): empty,
-        // and not counted below either. (65,535 groups of meshlets read
-        // through the garbage beside it read past every buffer.)
-        if (g.x > 65535u) {
-            g = uint3(0, 0, 0);
-        }
-        asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
-        cost = g.x * g.y * g.z * 128u;
-        groups = g;
+        words = g;
+        return g.x * g.y * g.z * 64u;
     }
-    costs[gi] = cost;
-    GroupMemoryBarrierWithGroupSync();
-    if (active && kind > 2) {
+    // Mesh dispatches: the console's are one-dimensional.
+    uint3 g = src_args.Load3(at);
+    // A record over the most a dispatch runs is a slot the title has
+    // not filled (the title leaves all ones there): empty,
+    // and not counted below either. (65,535 groups of meshlets read
+    // through the garbage beside it read past every buffer.)
+    if (g.x > 65535u) {
+        g = uint3(0, 0, 0);
+    }
+    asked = g.x;
+    g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+    words = g;
+    return g.x * g.y * g.z * 128u;
+}
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    uint eff_count = records;
+    bool ahead = (has_count & 2u) != 0;
+    if ((has_count & 1u) != 0) {
+        eff_count = min(eff_count, count_buf.Load(count_offset));
+    }
+    // Threads past the records take part in the group's charge and store
+    // nothing.
+    bool active = id.x < eff_count;
+    uint src_at = args_offset + id.x * stride;
+    // In bytes: strides are multiples of 4.
+    uint dst_at = id.x * stride;
+    if (active) {
+        uint3 words;
+        uint asked;
+        clamp_record(src_at, ahead, words, asked);
+        // Written as if the record fits; thread 0 empties the ones that do
+        // not, once the group's records are charged.
+        if (kind <= 1) {
+            dst_args.Store(dst_at, words.x);
+            dst_args.Store(dst_at + 4, words.y);
+            for (uint off = 8; off < stride; off += 4) {
+                dst_args.Store(dst_at + off, src_args.Load(src_at + off));
+            }
+        } else {
+            dst_args.Store(dst_at, words.x);
+            dst_args.Store(dst_at + 4, words.y);
+            dst_args.Store(dst_at + 8, words.z);
+            for (uint off = 12; off < stride; off += 4) {
+                dst_args.Store(dst_at + off, src_args.Load(src_at + off));
+            }
+        }
         // Diagnostics, in the budget buffer's next words (below): the
         // largest group count a mesh record asked for, and the groups
         // asked in all.
-        uint was;
-        InterlockedMax(largest_asked, asked, was);
-        InterlockedAdd(all_asked, min(asked, 1u << 24), was);
+        if (kind > 2 && asked > 0) {
+            uint was;
+            InterlockedMax(budget[1], asked, was);
+            InterlockedAdd(budget[2], min(asked, 1u << 24), was);
+        }
     }
+    // (The group's records are written before thread 0 empties those that
+    // did not fit.)
+    DeviceMemoryBarrierWithGroupSync();
     // The group's own records: none for a group past a count buffer's
     // count (an execution may ask for thousands and count a few), which
     // touches the budget not at all, as its threads did not before.
@@ -167,7 +376,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         while (before < BUDGET) {
             uint next = before;
             for (uint j = 0; j < n; j++) {
-                uint c = costs[j];
+                uint3 words;
+                uint asked;
+                uint c = clamp_record(args_offset + (first + j) * stride, ahead, words, asked);
                 if (c > 0 && next < BUDGET) {
                     next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
                 }
@@ -182,15 +393,26 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint refused = 0;
         uint biggest = 0;
         for (uint k = 0; k < n; k++) {
-            uint c = costs[k];
-            uint fit = 1;
+            uint3 words;
+            uint asked;
+            uint c = clamp_record(args_offset + (first + k) * stride, ahead, words, asked);
+            bool fit = true;
             if (c > 0) {
-                fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                fit = at < BUDGET && BUDGET - at >= c;
                 at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
-                refused += 1 - fit;
+                refused += fit ? 0u : 1u;
                 biggest = max(biggest, c);
             }
-            fits[k] = fit;
+            if (!fit) {
+                // The record runs empty: its count and instances, or its
+                // groups, are zero; the words copied beside them stay.
+                uint dst = (first + k) * stride;
+                dst_args.Store(dst, 0);
+                dst_args.Store(dst + 4, 0);
+                if (kind > 1) {
+                    dst_args.Store(dst + 8, 0);
+                }
+            }
         }
         // Diagnostics: the records that run empty for want of budget, and
         // the largest cost there was (small ones are not told).
@@ -200,36 +422,6 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         if (biggest >= (1u << 22)) {
             InterlockedMax(budget[4], biggest, told);
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (gi == 0 && kind > 2 && n > 0) {
-        uint was;
-        InterlockedMax(budget[1], largest_asked, was);
-        InterlockedAdd(budget[2], all_asked, was);
-    }
-    if (!active) {
-        return;
-    }
-    bool over = fits[gi] == 0;
-    if (kind <= 1) {
-        if (over) {
-            draw_counts = uint2(0, 0);
-        }
-        dst_args[dst_at] = draw_counts.x;
-        dst_args[dst_at + 1] = draw_counts.y;
-        for (uint off = 8; off < stride; off += 4) {
-            dst_args[dst_at + off / 4] = src_args.Load(src_at + off);
-        }
-    } else {
-        if (over) {
-            groups = uint3(0, 0, 0);
-        }
-        dst_args[dst_at] = groups.x;
-        dst_args[dst_at + 1] = groups.y;
-        dst_args[dst_at + 2] = groups.z;
-        for (uint off = 12; off < stride; off += 4) {
-            dst_args[dst_at + off / 4] = src_args.Load(src_at + off);
         }
     }
 }
@@ -251,7 +443,28 @@ fn clamp() -> Option<&'static Clamp> {
         .get_or_init(|| match make() {
             Ok(c) => Some(c),
             Err(e) => {
-                tracing::warn!(error = %e, "no argument clamp: indirect execution dropped");
+                if host().is_none() {
+                    // No device to compile for: not a shader failure.
+                    tracing::warn!(
+                        shader = "clamp",
+                        stage = "device",
+                        fallback = "none: indirect execution dropped",
+                        "no argument clamp: no host device"
+                    );
+                } else {
+                    // The stages before this one logged the shader, its
+                    // variant, the compiler's text and the retry (none); this
+                    // says what the failed clamp leaves behind.
+                    stats::shader_failure();
+                    tracing::warn!(
+                        error = %e,
+                        shader = "clamp",
+                        stage = "fallback",
+                        retried = false,
+                        fallback = "none: indirect execution dropped",
+                        "no argument clamp: indirect execution dropped"
+                    );
+                }
                 None
             }
         })
@@ -306,11 +519,18 @@ fn rest() -> u32 {
 }
 
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
-/// replaced).
+/// replaced). A failure logs the shader, the stage it failed at, the
+/// compiler's own text (when it gave one), the variant and the retry (none);
+/// the caller logs the fallback it takes ([`clamp`], [`batch_clamp`]).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let batched = source == batch::SOURCE;
-    let root = root_signature(device, batched)?;
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    // The batched clamp reads its jobs table at t4; a copy of its source
+    // with other words filled in (a test's) still is the batched one.
+    let batched = source.contains("ByteAddressBuffer jobs");
+    let shader = if batched { "batch" } else { "clamp" };
+    let (widest, rest) = (widest(amd(device)), rest());
+    let variant = format!("WIDEST {widest}, REST {rest}");
+    let root = root_signature(device, batched, shader, &variant)?;
+    let source = &format!("#define WIDEST {widest}u\n#define REST {rest}\n{source}");
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -318,7 +538,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
         D3DCompile(
             source.as_ptr().cast(),
             source.len(),
-            s!("clamp"),
+            if batched { s!("batch") } else { s!("clamp") },
             None,
             None,
             s!("main"),
@@ -330,16 +550,18 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
         )
     };
     if let Err(e) = compiled {
-        if let Some(errors) = errors {
-            // SAFETY: the blob's own bytes.
-            let text = unsafe {
-                std::slice::from_raw_parts(
-                    errors.GetBufferPointer().cast::<u8>(),
-                    errors.GetBufferSize(),
-                )
-            };
-            tracing::warn!("argument clamp: {}", String::from_utf8_lossy(text));
-        }
+        let text = compiler_text(errors.as_ref());
+        tracing::warn!(
+            shader,
+            stage = "compile",
+            entry = "main",
+            target = "cs_5_1",
+            variant = %variant,
+            retried = false,
+            error = %e,
+            compiler = %text,
+            "the {shader} argument clamp did not compile"
+        );
         return Err(e);
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
@@ -347,17 +569,43 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
     unsafe {
         let bytes =
             std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        let pso = match device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE {
                 pShaderBytecode: bytes.as_ptr().cast(),
                 BytecodeLength: bytes.len(),
             },
             ..Default::default()
-        })?;
+        }) {
+            Ok(pso) => pso,
+            Err(e) => {
+                tracing::warn!(
+                    shader,
+                    stage = "pipeline state",
+                    variant = %variant,
+                    retried = false,
+                    error = %e,
+                    "the {shader} argument clamp has no pipeline state"
+                );
+                return Err(e);
+            }
+        };
         #[cfg(feature = "diagnostics")]
         crate::host::name(&pso, || crate::replay::play::CLAMP.into());
         Ok(Clamp { root, pso })
+    }
+}
+
+/// The compiler's messages from an `ID3DBlob`, trimmed; empty if none.
+fn compiler_text(errors: Option<&ID3DBlob>) -> String {
+    let Some(errors) = errors else {
+        return String::new();
+    };
+    // SAFETY: the blob's own bytes.
+    unsafe {
+        let bytes =
+            std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize());
+        String::from_utf8_lossy(bytes).trim().to_owned()
     }
 }
 
@@ -367,7 +615,12 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
 /// and the count (t0, t1), the clamped arguments and the budget (u0, u1).
 /// The batched clamp: the four sources and the jobs (t0-t4), then u0, u1.
 /// Flags as a version 1.1 root signature string gets by default.
-fn root_signature(device: &ID3D12Device, batched: bool) -> windows::core::Result<ID3D12RootSignature> {
+fn root_signature(
+    device: &ID3D12Device,
+    batched: bool,
+    shader: &str,
+    variant: &str,
+) -> windows::core::Result<ID3D12RootSignature> {
     let view = |kind: D3D12_ROOT_PARAMETER_TYPE, register: u32| D3D12_ROOT_PARAMETER1 {
         ParameterType: kind,
         Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -414,15 +667,34 @@ fn root_signature(device: &ID3D12Device, batched: bool) -> windows::core::Result
     // before they are released.
     unsafe {
         if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
-            if let Some(error) = error {
-                let text = std::slice::from_raw_parts(error.GetBufferPointer().cast::<u8>(), error.GetBufferSize());
-                tracing::warn!("argument clamp root signature: {}", String::from_utf8_lossy(text));
-            }
+            let text = compiler_text(error.as_ref());
+            tracing::warn!(
+                shader,
+                stage = "root signature",
+                variant,
+                retried = false,
+                error = %e,
+                compiler = %text,
+                "the {shader} argument clamp has no root signature"
+            );
             return Err(e);
         }
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        device.CreateRootSignature(0, bytes)
+        match device.CreateRootSignature(0, bytes) {
+            Ok(root) => Ok(root),
+            Err(e) => {
+                tracing::warn!(
+                    shader,
+                    stage = "root signature",
+                    variant,
+                    retried = false,
+                    error = %e,
+                    "the {shader} argument clamp's root signature was not created"
+                );
+                Err(e)
+            }
+        }
     }
 }
 
@@ -437,7 +709,7 @@ fn min_stride(kind: u32) -> Option<u32> {
 }
 
 /// Validates record alignment and returns the scratch byte size `stride * records`.
-fn validate_layout(
+pub(crate) fn validate_layout(
     (kind, stride, records): (u32, u32, u32),
     src_offset: u64,
     count_offset: Option<u64>,
@@ -509,7 +781,10 @@ fn clamp_into(
     let before = list.indirect_state(dst);
     let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
     if recorded {
+        // The clamp's two barriers, and its dispatch when it has records.
+        list.count_commands(2 + u64::from(spec.2 > 0));
         list.indirect_readable(dst);
+        stats::clamped(u64::from(spec.2));
     }
     recorded
 }
@@ -628,7 +903,28 @@ fn batch_clamp() -> Option<&'static Clamp> {
             match made {
                 Ok(c) => Some(c),
                 Err(e) => {
-                    tracing::warn!(error = %e, "no batched argument clamp: records are clamped one at a time");
+                    if host().is_none() {
+                        tracing::warn!(
+                            shader = "batch",
+                            stage = "device",
+                            fallback = "records are clamped one at a time",
+                            "no batched argument clamp: no host device"
+                        );
+                    } else {
+                        // The stages before this one logged the shader, its
+                        // variant, the compiler's text and the retry (none);
+                        // this says what the fallback does (one record at a
+                        // time, on the clamp of one execution).
+                        stats::shader_failure();
+                        tracing::warn!(
+                            error = %e,
+                            shader = "batch",
+                            stage = "fallback",
+                            retried = false,
+                            fallback = "records are clamped one at a time",
+                            "no batched argument clamp: records are clamped one at a time"
+                        );
+                    }
                     None
                 }
             }
@@ -671,6 +967,7 @@ pub(crate) fn open_batch(
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+    list.count_commands(3);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
@@ -705,14 +1002,17 @@ pub(crate) mod tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::Interface;
 
+    // Atomics on a structured buffer's element: Wine's compiler (vkd3d-shader)
+    // has no Interlocked* methods on a byte-address buffer, and stores nothing
+    // to structured buffers, so the atomics are the only access needed.
     const WORKER_CS: &str = r#"
 #define RS "UAV(u0)"
-RWByteAddressBuffer hits : register(u0);
+RWStructuredBuffer<uint> hits : register(u0);
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void main() {
     uint prev;
-    hits.InterlockedAdd(0, 1, prev);
+    InterlockedAdd(hits[0], 1, prev);
 }
 "#;
 
@@ -915,6 +1215,175 @@ void main() {
         }
     }
 
+    /// Splits a root signature string at commas outside parentheses.
+    fn split_terms(s: &str) -> Vec<&str> {
+        let (mut depth, mut from) = (0i32, 0usize);
+        let mut out = Vec::new();
+        for (i, c) in s.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    out.push(s[from..i].trim());
+                    from = i + 1;
+                }
+                _ => {}
+            }
+        }
+        out.push(s[from..].trim());
+        out
+    }
+
+    /// The value of `key=value` (or `key = value`) in a root signature term.
+    fn value_of<'a>(part: &'a str, key: &str) -> Option<&'a str> {
+        let part = part.trim();
+        let rest = part.strip_prefix(key)?;
+        rest.trim_start().strip_prefix('=').map(|v| v.trim())
+    }
+
+    /// The root signature a test shader's `#define RS "..."` names, built
+    /// here: Wine's compiler (vkd3d-shader) ignores `[RootSignature]` and
+    /// embeds none, so `CreateRootSignature` from the bytecode fails there.
+    /// Handles what the tests' workers use: `RootConstants`, root `SRV` and
+    /// `UAV` registers, and descriptor tables of SRV or CBV ranges; any other
+    /// term is refused.
+    fn worker_root(device: &ID3D12Device, source: &str) -> windows::core::Result<ID3D12RootSignature> {
+        use windows::Win32::Foundation::E_FAIL;
+        let fail = |what: String| windows::core::Error::new(E_FAIL, what);
+        const AT: &str = "#define RS \"";
+        let start = source.find(AT).ok_or_else(|| fail("no RS string".into()))? + AT.len();
+        let len = source[start..].find('"').ok_or_else(|| fail("unclosed RS string".into()))?;
+        let view = |kind: D3D12_ROOT_PARAMETER_TYPE, register: u32| D3D12_ROOT_PARAMETER1 {
+            ParameterType: kind,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: register,
+                    RegisterSpace: 0,
+                    Flags: if kind == D3D12_ROOT_PARAMETER_TYPE_UAV {
+                        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                    } else {
+                        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                    },
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+        // Each table's ranges live on the heap until the description is serialized.
+        let mut tables: Vec<Vec<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+        for term in split_terms(&source[start..start + len]) {
+            let inner = |prefix: &str| term.strip_prefix(prefix).and_then(|s| s.strip_suffix(')')).map(str::trim);
+            if let Some(reg) = inner("UAV(u") {
+                let reg: u32 = reg.parse().map_err(|_| fail(format!("term {term}")))?;
+                params.push(view(D3D12_ROOT_PARAMETER_TYPE_UAV, reg));
+            } else if let Some(reg) = inner("SRV(t") {
+                let reg: u32 = reg.parse().map_err(|_| fail(format!("term {term}")))?;
+                params.push(view(D3D12_ROOT_PARAMETER_TYPE_SRV, reg));
+            } else if let Some(inner) = inner("RootConstants(") {
+                let n = inner.split(',').find_map(|p| value_of(p, "num32BitConstants"));
+                // The register is the `bN` word, as on `register(bN)`.
+                let b = inner
+                    .split(',')
+                    .find_map(|p| p.trim().strip_prefix('b'))
+                    .and_then(|v| v.trim().parse::<u32>().ok());
+                let (Some(n), Some(b)) = (n.and_then(|v| v.parse::<u32>().ok()), b)
+                else {
+                    return Err(fail(format!("term {term}")));
+                };
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Constants: D3D12_ROOT_CONSTANTS {
+                            ShaderRegister: b,
+                            RegisterSpace: 0,
+                            Num32BitValues: n,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+            } else if let Some(inner) = inner("DescriptorTable(") {
+                let mut ranges: Vec<D3D12_DESCRIPTOR_RANGE1> = Vec::new();
+                let mut offset = 0u32;
+                for part in split_terms(inner) {
+                    let (kind, body) = part
+                        .split_once('(')
+                        .and_then(|(k, r)| r.strip_suffix(')').map(|r| (k.trim(), r)))
+                        .ok_or_else(|| fail(format!("range {part}")))?;
+                    let (range_type, first) = match kind {
+                        "SRV" => (D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 't'),
+                        "CBV" => (D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 'b'),
+                        _ => return Err(fail(format!("range {part}"))),
+                    };
+                    let args = split_terms(body);
+                    let register: u32 = args[0]
+                        .strip_prefix(first)
+                        .and_then(|r| r.parse().ok())
+                        .ok_or_else(|| fail(format!("range {part}")))?;
+                    let num = inner_num(&args, "numDescriptors");
+                    let flags = args.iter().find_map(|a| value_of(a, "flags")).unwrap_or("");
+                    let mut range_flags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
+                    if flags.contains("DESCRIPTORS_VOLATILE") {
+                        range_flags |= D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
+                    }
+                    if flags.contains("DATA_VOLATILE") {
+                        range_flags |= D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+                    }
+                    ranges.push(D3D12_DESCRIPTOR_RANGE1 {
+                        RangeType: range_type,
+                        NumDescriptors: num.unwrap_or(u32::MAX),
+                        BaseShaderRegister: register,
+                        RegisterSpace: 0,
+                        Flags: range_flags,
+                        OffsetInDescriptorsFromTableStart: offset,
+                    });
+                    offset = offset.saturating_add(num.unwrap_or(0));
+                }
+                let at = tables.len();
+                tables.push(ranges);
+                let ranges = &tables[at];
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: ranges.len() as u32,
+                            pDescriptorRanges: ranges.as_ptr(),
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+            } else {
+                return Err(fail(format!("unsupported root signature term: {term}")));
+            }
+        }
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: params.len() as u32,
+                    pParameters: params.as_ptr(),
+                    NumStaticSamplers: 0,
+                    pStaticSamplers: std::ptr::null(),
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+                },
+            },
+        };
+        let mut blob: Option<ID3DBlob> = None;
+        let mut error: Option<ID3DBlob> = None;
+        // SAFETY: `desc` points at live `params`, tables and ranges until serialized.
+        unsafe {
+            D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error))?;
+            let blob = blob.ok_or_else(windows::core::Error::empty)?;
+            let bytes =
+                std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            device.CreateRootSignature(0, bytes)
+        }
+    }
+
+    /// A `numDescriptors=M` argument of a descriptor range, if given.
+    fn inner_num(args: &[&str], key: &str) -> Option<u32> {
+        args.iter().find_map(|a| value_of(a, key)).and_then(|v| v.parse().ok())
+    }
+
     fn compile_cs(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
         let mut code: Option<ID3DBlob> = None;
         // SAFETY: source and entry names outlive `D3DCompile`.
@@ -937,7 +1406,13 @@ void main() {
                 code.GetBufferPointer().cast::<u8>(),
                 code.GetBufferSize(),
             );
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            // Microsoft's compiler embeds the shader's [RootSignature]; Wine's
+            // (vkd3d-shader) ignores the attribute, so its bytecode has none.
+            let root: ID3D12RootSignature = if bytes.windows(4).any(|w| w == b"RTS0") {
+                device.CreateRootSignature(0, bytes)?
+            } else {
+                worker_root(device, source)?
+            };
             let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE {
@@ -2669,6 +3144,480 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         assert_eq!(left, 50);
     }
 
+    /// Both clamps compile with the system's compiler (under Wine,
+    /// vkd3d-shader's: no indexed groupshared stores, no structured buffer
+    /// stores), in every shape the host may build them in.
+    #[test]
+    fn the_clamps_compile() {
+        for (what, source) in [("one", SOURCE), ("batch", batch::SOURCE)] {
+            for (widest, rest) in [(65_535u32, 0u32), (1 << 20, 1)] {
+                let full = format!("#define WIDEST {widest}u\n#define REST {rest}\n{source}");
+                crate::host::compile(&full, s!("main"), s!("cs_5_1"))
+                    .unwrap_or_else(|e| panic!("the {what} clamp (WIDEST {widest}, REST {rest}): {e:?}"));
+            }
+        }
+    }
+
+    /// Both clamp sources keep away from the constructs Wine's compiler
+    /// (vkd3d-shader) stops at: an indexed store to groupshared memory
+    /// (E5017, see `an_indexed_groupshared_store_fails_on_wine`) and stores
+    /// to a structured buffer. `dst_args` is a byte-address buffer and
+    /// `budget` is touched by atomics only.
+    #[test]
+    fn the_clamps_avoid_indexed_groupshared_stores() {
+        for (what, source) in [("one", SOURCE), ("batch", batch::SOURCE)] {
+            // The comments name the constructs; the code must not use them.
+            let code: Vec<&str> = source
+                .lines()
+                .map(|line| line.split("//").next().unwrap_or(""))
+                .collect();
+            assert!(
+                !code.iter().any(|line| line.contains("groupshared")),
+                "the {what} clamp declares groupshared memory"
+            );
+            for line in code.iter().filter(|line| line.contains("RWStructuredBuffer")) {
+                assert!(
+                    line.contains("budget"),
+                    "the {what} clamp stores through a structured buffer: {line}"
+                );
+            }
+        }
+    }
+
+    /// The compiler's own verdict on the pattern the clamps used to have:
+    /// under Wine (vkd3d-shader) an indexed store to groupshared memory is
+    /// E5017, "Store to indexed TGSM", and D3DCompile returns E_NOTIMPL.
+    /// Other compilers compile the pattern; there the clamp sources stay
+    /// clear of it all the same (`the_clamps_avoid_indexed_groupshared_stores`).
+    #[test]
+    fn an_indexed_groupshared_store_fails_on_wine() {
+        // The shape of the clamps before the rewrite: a groupshared array
+        // written at the lane's own index and read back after a barrier.
+        const OLD: &str = r#"
+groupshared uint costs[64];
+RWByteAddressBuffer dst : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint gi : SV_GroupIndex) {
+    costs[gi] = gi;
+    GroupMemoryBarrierWithGroupSync();
+    dst.Store(gi * 4, costs[gi]);
+}
+"#;
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: the source and names live through the call; out pointers
+        // ours.
+        let compiled = unsafe {
+            D3DCompile(
+                OLD.as_ptr().cast(),
+                OLD.len(),
+                s!("clamp"),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        let Err(e) = compiled else {
+            // Not vkd3d-shader (Microsoft's compiler takes the pattern).
+            return;
+        };
+        let text = compiler_text(errors.as_ref());
+        assert!(
+            text.contains("E5017") && text.contains("TGSM"),
+            "the indexed groupshared store failed with {e:?}, not E5017: {text}"
+        );
+        assert_eq!(
+            e.code().0,
+            0x8000_4001u32 as i32,
+            "E_NOTIMPL, as the clamp's log once showed: {e:?}"
+        );
+    }
+
+    /// A source that does not compile fails cleanly: `make_from` logs the
+    /// shader, stage and compiler's text and returns the error; the clamps
+    /// still compile on the same device afterwards.
+    #[test]
+    fn a_broken_clamp_source_fails_without_a_pipeline() {
+        let Some(host) = host() else {
+            return;
+        };
+        let e = make_from(&host.device, "this is not HLSL")
+            .err()
+            .expect("a broken source has no pipeline");
+        assert_ne!(e.code().0, 0, "a failing HRESULT: {e:?}");
+        assert!(make_from(&host.device, SOURCE).is_ok(), "the one clamp compiles on the same device");
+    }
+
+    /// The compiled clamps, reflected: a DXBC container of compute shader
+    /// model 5.1 whose bound resources are the registers their root
+    /// signatures bind ([`root_signature`]): `src_args` t0 and `count_buf`
+    /// t1, `dst_args` u0 and `budget` u1, and the constants b0 for one; the
+    /// four sources t0-t3 and `jobs` t4, then u0 and u1 for the batch.
+    /// Compiled by the system's compiler (under Wine, vkd3d-shader's).
+    #[test]
+    fn the_clamps_compile_to_cs_5_1_with_the_expected_bindings() {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DReflect;
+        use windows::Win32::Graphics::Direct3D::{
+            D3D_SIT_BYTEADDRESS, D3D_SIT_CBUFFER, D3D_SIT_TEXTURE, D3D_SIT_UAV_RWBYTEADDRESS,
+            D3D_SIT_UAV_RWSTRUCTURED, D3D_SIT_UAV_RWTYPED,
+        };
+        // (the shader, its source, its bound resources)
+        for (what, source, resources) in [("one", SOURCE, 5usize), ("batch", batch::SOURCE, 7)] {
+            for (widest, rest) in [(65_535u32, 0u32), (1 << 20, 1)] {
+                let full = format!("#define WIDEST {widest}u\n#define REST {rest}\n{source}");
+                let bytes = crate::host::compile(&full, s!("main"), s!("cs_5_1"))
+                    .unwrap_or_else(|e| panic!("the {what} clamp (WIDEST {widest}, REST {rest}): {e:?}"));
+                assert_eq!(&bytes[..4], b"DXBC", "the {what} clamp: a DXBC container");
+                // SAFETY: live bytecode; the reflector holds its own copy.
+                let mut refl: Option<ID3D12ShaderReflection> = None;
+                unsafe {
+                    D3DReflect(
+                        bytes.as_ptr().cast(),
+                        bytes.len(),
+                        &ID3D12ShaderReflection::IID,
+                        (&mut refl as *mut Option<ID3D12ShaderReflection>).cast(),
+                    )
+                }
+                .unwrap_or_else(|e| panic!("the {what} clamp does not reflect: {e:?}"));
+                let refl = refl.expect("a reflector");
+                // SAFETY: a zeroed description filled by the reflector.
+                let mut desc: D3D12_SHADER_DESC = unsafe { std::mem::zeroed() };
+                // SAFETY: as above.
+                unsafe { refl.GetDesc(&mut desc) }.expect("a shader description");
+                assert_eq!(
+                    desc.Version, 0x0005_0051,
+                    "the {what} clamp: compute shader model 5.1 (the version token)"
+                );
+                assert_eq!(desc.BoundResources as usize, resources, "the {what} clamp: bound resources");
+                let mut bindings = Vec::new();
+                for i in 0..desc.BoundResources {
+                    // SAFETY: a zeroed description filled by the reflector.
+                    let mut b: D3D12_SHADER_INPUT_BIND_DESC = unsafe { std::mem::zeroed() };
+                    // SAFETY: as above.
+                    unsafe { refl.GetResourceBindingDesc(i, &mut b) }.expect("a binding description");
+                    // SAFETY: the reflector's own name string.
+                    let name = unsafe { b.Name.to_string() }.unwrap_or_default();
+                    assert_eq!(
+                        (b.BindCount, b.Space),
+                        (1, 0),
+                        "the {what} clamp, {name}: one register in space 0"
+                    );
+                    bindings.push((name, b.BindPoint, b.Type.0 as u32));
+                }
+                let bound = |name: &str| {
+                    let (_, register, kind) = *bindings
+                        .iter()
+                        .find(|(n, _, _)| n == name)
+                        .unwrap_or_else(|| panic!("the {what} clamp binds {name}: {bindings:?}"));
+                    (register, kind)
+                };
+                // Raw buffers are read as textures by vkd3d's reflection and
+                // as byte addresses by Microsoft's; a structured buffer is
+                // structured on both.
+                let raw_srvs = [D3D_SIT_TEXTURE.0 as u32, D3D_SIT_BYTEADDRESS.0 as u32];
+                let raw_uavs = [D3D_SIT_UAV_RWTYPED.0 as u32, D3D_SIT_UAV_RWBYTEADDRESS.0 as u32];
+                let structured = D3D_SIT_UAV_RWSTRUCTURED.0 as u32;
+                let sources: &[(&str, u32)] = if what == "one" {
+                    &[("src_args", 0), ("count_buf", 1)]
+                } else {
+                    &[("src0", 0), ("src1", 1), ("src2", 2), ("src3", 3), ("jobs", 4)]
+                };
+                for &(name, register) in sources {
+                    let (bound_at, kind) = bound(name);
+                    assert_eq!(bound_at, register, "the {what} clamp, {name}: its register");
+                    assert!(raw_srvs.contains(&kind), "the {what} clamp, {name}: a raw shader resource ({kind})");
+                }
+                let (bound_at, kind) = bound("dst_args");
+                assert_eq!(bound_at, 0, "the {what} clamp: dst_args is u0");
+                assert!(raw_uavs.contains(&kind), "the {what} clamp: dst_args is a raw unordered access buffer ({kind})");
+                let (bound_at, kind) = bound("budget");
+                assert_eq!((bound_at, kind), (1, structured), "the {what} clamp: budget is u1, a structured buffer");
+                if what == "one" {
+                    let (bound_at, kind) = bound("Record");
+                    assert_eq!((bound_at, kind), (0, D3D_SIT_CBUFFER.0 as u32), "the clamp: Record is b0");
+                }
+            }
+        }
+    }
+
+    /// The clamp on the host's device (it runs under Wine too, where there is
+    /// no WARP adapter): a group's records are charged in lane order, the ones
+    /// that do not fit run empty and keep the words beside them, a count
+    /// buffer bounds the records and leaves the slots past it alone, and the
+    /// budget and its diagnostics are what the clamp says.
+    #[test]
+    fn host_clamp_bounds_records_in_lane_order() {
+        const CAP: u32 = 1 << 27;
+        let Some(host) = host() else {
+            return;
+        };
+        let Ok(clamp) = make_from(&host.device, SOURCE) else {
+            panic!("the clamp must compile on the host device");
+        };
+        let Ok(rest_clamp) = make_from(&host.device, &SOURCE.replace("REST ?", "true ?")) else {
+            panic!("the rest clamp must compile on the host device");
+        };
+
+        /// Runs `clamp` over `src_words` (records of `kind`, `stride` bytes,
+        /// `records` of them), bounded by `count` when given, with `left` of
+        /// the budget left before. The clamped records (every word of the
+        /// destination, 0xEEEEEEEE where nothing wrote) and budget words 0-4.
+        fn clamp_once(
+            clamp: &Clamp,
+            spec: (u32, u32, u32),
+            src_words: &[u32],
+            count: Option<u32>,
+            dst_words: usize,
+            left: u32,
+        ) -> Option<(Vec<u32>, [u32; 5])> {
+            const CAP: u32 = 1 << 27;
+            let host = super::host()?;
+            let list = host.new_list().ok()?;
+            let (dst, dst_ptr) = host.shared_buffer((dst_words * 4) as u64)?;
+            // SAFETY: a mapped host buffer, large enough.
+            unsafe { std::ptr::write_bytes(dst_ptr, 0xEE, dst_words * 4) };
+            let (src, src_ptr) = host.shared_buffer((src_words.len() * 4) as u64)?;
+            // SAFETY: a mapped host buffer, large enough.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src_words.as_ptr(), src_ptr.cast::<u32>(), src_words.len());
+            }
+            let (count_buf, count_ptr) = host.shared_buffer(16)?;
+            // SAFETY: a mapped host buffer.
+            unsafe { (count_ptr as *mut u32).write_volatile(count.unwrap_or(0)) };
+            let (budget, budget_ptr) = host.shared_buffer(256)?;
+            // SAFETY: a mapped host buffer of 256 bytes.
+            unsafe {
+                std::ptr::write_bytes(budget_ptr, 0, 256);
+                (budget_ptr as *mut u32).write_volatile(CAP - left);
+            }
+            // SAFETY: live buffers.
+            let budget_gpu = unsafe { budget.GetGPUVirtualAddress() };
+            let count_arg = count.map(|_| (&count_buf, 0u64));
+            let recorded = record_clamp_as(
+                clamp,
+                &list.list,
+                (&dst, D3D12_RESOURCE_STATE_COMMON),
+                budget_gpu,
+                (&src, 0),
+                count_arg,
+                spec,
+                false,
+            );
+            assert!(recorded, "the clamp must record");
+            list.close();
+            host.execute(&[&list]);
+            list.reset();
+            // SAFETY: the submission has run; mapped host buffers read here.
+            unsafe {
+                let out = std::slice::from_raw_parts(dst_ptr.cast::<u32>(), dst_words).to_vec();
+                let mut words = [0u32; 5];
+                for (i, word) in words.iter_mut().enumerate() {
+                    *word = (budget_ptr as *const u32).add(i).read_volatile();
+                }
+                Some((out, words))
+            }
+        }
+
+        // Draws of 100, 250, 50 and 100 with 300 left: the first fits, the
+        // second does not (it runs empty, keeping 7 and 9), the last two fit.
+        let draws = [100u32, 1, 7, 9, 250, 1, 7, 9, 50, 1, 7, 9, 100, 1, 7, 9];
+        let (out, budget) = clamp_once(&clamp, (0, 16, 4), &draws, None, 16, 300).expect("host buffers");
+        assert_eq!(out[0..4], [100, 1, 7, 9], "the first record fits");
+        assert_eq!(out[4..8], [0, 0, 7, 9], "the second runs empty");
+        assert_eq!(out[8..12], [50, 1, 7, 9], "the third fits");
+        assert_eq!(out[12..16], [100, 1, 7, 9], "the fourth fits");
+        assert_eq!(budget, [CAP - 50, 0, 0, 1, 0]);
+
+        // With REST, the one that does not fit takes the rest and the ones
+        // after it run empty.
+        let (out, budget) = clamp_once(&rest_clamp, (0, 16, 4), &draws, None, 16, 300).expect("host buffers");
+        assert_eq!(out, [100, 1, 7, 9, 0, 0, 7, 9, 0, 0, 7, 9, 0, 0, 7, 9]);
+        assert_eq!(budget, [CAP, 0, 0, 3, 0]);
+
+        // A count buffer bounds the records; the slots past it (all ones, a
+        // slot the title has not filled) are left as they were.
+        let counted = [10u32, 2, 7, 9, 100, 1, 5, 6, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF];
+        let (out, budget) = clamp_once(&clamp, (0, 16, 3), &counted, Some(2), 12, 1000).expect("host buffers");
+        assert_eq!(out[0..8], [10, 2, 7, 9, 100, 1, 5, 6]);
+        assert_eq!(out[8..12], [0xEEEE_EEEE; 4], "a record past the count is not touched");
+        assert_eq!(budget, [CAP - 1000 + 120, 0, 0, 0, 0]);
+
+        // Dispatches: the three group words are zeroed when it does not fit
+        // (the word beside them stays); one that fits keeps all four.
+        let dispatch = [1u32, 1, 1, 0xAAAA];
+        let (out, budget) = clamp_once(&clamp, (2, 16, 1), &dispatch, None, 4, 10).expect("host buffers");
+        assert_eq!(out, [0, 0, 0, 0xAAAA]);
+        assert_eq!(budget, [CAP - 10, 0, 0, 1, 0]);
+        let (out, budget) = clamp_once(&clamp, (2, 16, 1), &dispatch, None, 4, 64).expect("host buffers");
+        assert_eq!(out, [1, 1, 1, 0xAAAA]);
+        assert_eq!(budget, [CAP, 0, 0, 0, 0]);
+
+        // Mesh dispatches (kind 10): one in y and z, an oversized record
+        // emptied and not counted, the asked groups in words 1 and 2.
+        let mesh = [5u32, 1, 1, 70000, 1, 1, 7, 5, 2];
+        let (out, budget) = clamp_once(&clamp, (10, 12, 3), &mesh, None, 9, 2000).expect("host buffers");
+        assert_eq!(out, [5, 1, 1, 0, 0, 0, 7, 1, 1]);
+        assert_eq!(budget, [CAP - 2000 + 1536, 7, 12, 0, 0]);
+
+        // A draw refused for want of budget is counted and the words beside
+        // its counts stay. Its cost (500_000) is under the 2^22 from which
+        // the largest is told in word 4: under Wine's D3DMetal runtime an
+        // atomic on a structured buffer past element 3 lands at t + t/4
+        // (element 4 at 5), so word 4 cannot be read there.
+        let big = [1u32, 500_000, 7, 9];
+        let (out, budget) = clamp_once(&clamp, (0, 16, 1), &big, None, 4, 0).expect("host buffers");
+        assert_eq!(out, [0, 0, 7, 9]);
+        assert_eq!(budget, [CAP, 0, 0, 1, 0]);
+
+        // More than one group: 64 records in the first, 6 in the second.
+        let many: Vec<u32> = (0..70u32).flat_map(|i| [1, 1, i, 7]).collect();
+        let (out, budget) = clamp_once(&clamp, (0, 16, 70), &many, None, 280, 1000).expect("host buffers");
+        assert_eq!(out, many);
+        assert_eq!(budget, [CAP - 1000 + 70, 0, 0, 0, 0]);
+    }
+
+    /// The batched clamp on the host's device (it runs under Wine too): jobs
+    /// are charged in lane order, each for the executions that read it; the
+    /// ones that do not fit run empty in their slots and keep the words
+    /// beside them; the budget and its diagnostics are what the clamp says.
+    #[test]
+    fn host_batch_clamp_bounds_jobs_in_lane_order() {
+        let Some(host) = host() else {
+            return;
+        };
+        let Ok(one) = make_from(&host.device, batch::SOURCE) else {
+            panic!("the batched clamp must compile on the host device");
+        };
+        let Ok(rest) = make_from(&host.device, &batch::SOURCE.replace("REST ?", "true ?")) else {
+            panic!("the rest batched clamp must compile on the host device");
+        };
+
+        /// Runs `clamp` over the jobs `(offset in words of the source, kind,
+        /// executions that read it)`, with `left` of the budget left before.
+        /// The scratch buffer's words (a [`batch::SLOT`] each, 0xEEEEEEEE
+        /// where nothing wrote) and budget words 0-4.
+        fn run(
+            clamp: &Clamp,
+            src_words: &[u32],
+            jobs: &[(u32, u32, u32)],
+            slots: usize,
+            left: u32,
+        ) -> Option<(Vec<u32>, [u32; 5])> {
+            const CAP: u32 = 1 << 27;
+            let host = super::host()?;
+            let list = host.new_list().ok()?;
+            let (src, src_ptr) = host.shared_buffer((src_words.len() * 4) as u64)?;
+            // SAFETY: a mapped host buffer, large enough.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src_words.as_ptr(), src_ptr.cast::<u32>(), src_words.len());
+            }
+            let (table, table_ptr) = host.shared_buffer(batch::TABLE)?;
+            // SAFETY: a mapped host buffer of batch::TABLE bytes.
+            unsafe { std::ptr::write_bytes(table_ptr, 0, batch::TABLE as usize) };
+            // SAFETY: mapped memory of a job table the list reads only when
+            // it runs, after the jobs are added.
+            let mut t = unsafe { batch::Table::new(table_ptr, 0, [1, 2, 3, 4]) };
+            for (i, &(offset, kind, times)) in jobs.iter().enumerate() {
+                for _ in 0..times {
+                    let place = t.place(1, u64::from(offset) * 4, kind);
+                    assert_eq!(place, Some(i as u64 * u64::from(batch::SLOT)), "job {i} has its own slot");
+                }
+            }
+            let (dst, dst_ptr) = host.shared_buffer((slots as u64) * u64::from(batch::SLOT))?;
+            // SAFETY: a mapped host buffer, large enough.
+            unsafe { std::ptr::write_bytes(dst_ptr, 0xEE, slots * batch::SLOT as usize) };
+            let (budget, budget_ptr) = host.shared_buffer(256)?;
+            // SAFETY: a mapped host buffer of 256 bytes.
+            unsafe {
+                std::ptr::write_bytes(budget_ptr, 0, 256);
+                (budget_ptr as *mut u32).write_volatile(CAP - left);
+            }
+            // SAFETY: live buffers.
+            let (src_gpu, budget_gpu, table_gpu) = unsafe {
+                (
+                    src.GetGPUVirtualAddress(),
+                    budget.GetGPUVirtualAddress(),
+                    table.GetGPUVirtualAddress(),
+                )
+            };
+            batch::record(clamp, &list.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
+            list.close();
+            host.execute(&[&list]);
+            list.reset();
+            // SAFETY: the submission has run; mapped host buffers read here.
+            unsafe {
+                let out = std::slice::from_raw_parts(
+                    dst_ptr.cast::<u32>(),
+                    slots * batch::SLOT as usize / 4,
+                )
+                .to_vec();
+                let mut words = [0u32; 5];
+                for (i, word) in words.iter_mut().enumerate() {
+                    *word = (budget_ptr as *const u32).add(i).read_volatile();
+                }
+                Some((out, words))
+            }
+        }
+        const S: usize = batch::SLOT as usize / 4;
+        let slot = |out: &[u32], i: usize| out[i * S..i * S + 4].to_vec();
+        const CAP: u32 = 1 << 27;
+
+        // Draws of 100, 250, 50 and 100 with 300 left: the second runs empty
+        // (keeping 7 and 9), the others fit; each slot has 32 bytes.
+        let draws = [100u32, 1, 7, 9, 250, 1, 7, 9, 50, 1, 7, 9, 100, 1, 7, 9];
+        let jobs = [(0, 0, 1), (4, 0, 1), (8, 0, 1), (12, 0, 1)];
+        let (out, budget) = run(&one, &draws, &jobs, 4, 300).expect("host buffers");
+        assert_eq!(slot(&out, 0), [100, 1, 7, 9]);
+        assert_eq!(slot(&out, 1), [0, 0, 7, 9]);
+        assert_eq!(slot(&out, 2), [50, 1, 7, 9]);
+        assert_eq!(slot(&out, 3), [100, 1, 7, 9]);
+        assert_eq!(out[0..S], [100, 1, 7, 9, 0xEEEE_EEEE, 0xEEEE_EEEE, 0xEEEE_EEEE, 0xEEEE_EEEE]);
+        assert_eq!(budget, [CAP - 50, 0, 0, 1, 0]);
+
+        // With REST, the one that does not fit takes the rest.
+        let (out, budget) = run(&rest, &draws, &jobs, 4, 300).expect("host buffers");
+        for i in 0..4 {
+            assert_eq!(slot(&out, i), if i == 0 { [100, 1, 7, 9] } else { [0, 0, 7, 9] }, "slot {i}");
+        }
+        assert_eq!(budget, [CAP, 0, 0, 3, 0]);
+
+        // A dispatch read by two executions is charged twice; its three
+        // words are written and the rest of the slot stays.
+        let (out, budget) = run(&one, &[10, 1, 1], &[(0, 2, 2)], 1, 2000).expect("host buffers");
+        assert_eq!(slot(&out, 0), [10, 1, 1, 0xEEEE_EEEE]);
+        assert_eq!(budget, [CAP - 2000 + 1280, 0, 0, 0, 0]);
+
+        // Mesh dispatches: one in y and z, an oversized record emptied and
+        // not counted, the asked groups in words 1 and 2.
+        let mesh = [5u32, 1, 1, 70000, 1, 1, 7, 5, 2];
+        let (out, budget) = run(&one, &mesh, &[(0, 10, 1), (3, 10, 1), (6, 10, 1)], 3, 10_000).expect("host buffers");
+        assert_eq!(slot(&out, 0), [5, 1, 1, 0xEEEE_EEEE]);
+        assert_eq!(slot(&out, 1), [0, 0, 0, 0xEEEE_EEEE]);
+        assert_eq!(slot(&out, 2), [7, 1, 1, 0xEEEE_EEEE]);
+        assert_eq!(budget, [CAP - 10_000 + 1536, 7, 12, 0, 0]);
+
+        // A draw refused for want of budget is counted and the words beside
+        // its counts stay (its cost is under the 2^22 of word 4's note, for
+        // the reason given in the one-record test above).
+        let (out, budget) = run(&one, &[1, 500_000, 7, 9], &[(0, 0, 1)], 1, 0).expect("host buffers");
+        assert_eq!(slot(&out, 0), [0, 0, 7, 9]);
+        assert_eq!(budget, [CAP, 0, 0, 1, 0]);
+
+        // More than one group: 64 jobs in the first, 6 in the second.
+        let many: Vec<u32> = (0..70u32).flat_map(|i| [1, 1, i, 7]).collect();
+        let jobs: Vec<(u32, u32, u32)> = (0..70).map(|i| (i * 4, 0, 1)).collect();
+        let (out, budget) = run(&one, &many, &jobs, 70, 1000).expect("host buffers");
+        for i in 0..70 {
+            assert_eq!(slot(&out, i), [1, 1, i as u32, 7], "slot {i}");
+        }
+        assert_eq!(budget, [CAP - 1000 + 70, 0, 0, 0, 0]);
+    }
+
     /// Draws of 100, 250, 50 and 100 with 300 left of the budget: what is
     /// left then, and the records as clamped.
     fn four_records_of_a_group(rest: bool) -> Option<(u32, Vec<u32>)> {
@@ -3032,17 +3981,23 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     /// ([`widest`]), clamped one by one and in a batch. Others are not asked.
     #[test]
     fn card_runs_wide_indirect_dispatches() {
+        // A marker per group written as a raw byte store, and the totals in a
+        // structured buffer's fixed words: Wine's compiler (vkd3d-shader) has
+        // no Interlocked* on a byte-address buffer, and on D3DMetal under
+        // Wine atomics to dynamically indexed structured-buffer elements lose
+        // every fifth group (a plain dispatch loses them the same way).
         const CS: &str = r#"
-#define RS "UAV(u0)"
+#define RS "UAV(u0), UAV(u1)"
 RWByteAddressBuffer seen : register(u0);
+RWStructuredBuffer<uint> totals : register(u1);
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
+    seen.Store(16 + group.x * 4, 1);
     uint was;
-    seen.InterlockedAdd(0, 1, was);
-    seen.InterlockedMax(4, group.x, was);
-    seen.InterlockedMax(8, thread.x, was);
-    seen.InterlockedAdd(16 + group.x * 4, 1, was);
+    InterlockedAdd(totals[0], 1, was);
+    InterlockedMax(totals[1], group.x, was);
+    InterlockedMax(totals[2], thread.x, was);
 }
 "#;
         let Some(mut gpu) = WarpHarness::on(false) else {
@@ -3063,11 +4018,13 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 let size = 16 + (4 << 20) + 16;
                 let seen = gpu.default_uav(size);
                 let (back, back_ptr, _) = gpu.shared_buffer(size);
+                let (_totals, totals_ptr, totals_gpu) = gpu.shared_buffer(256);
                 let dst = gpu.default_uav(64 << 10);
                 // SAFETY: mapped buffers, which nothing reads yet; an open
                 // list and live buffers.
                 unsafe {
                     std::ptr::write_bytes(budget_ptr, 0, 256);
+                    std::ptr::write_bytes(totals_ptr, 0, 256);
                     for (w, word) in [asked, 1, 1].into_iter().enumerate() {
                         src_ptr.cast::<u32>().add(w).write_volatile(word);
                     }
@@ -3081,6 +4038,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                     gpu.list.SetComputeRootSignature(&worker.root);
                     gpu.list.SetPipelineState(&worker.pso);
                     gpu.list.SetComputeRootUnorderedAccessView(0, seen.GetGPUVirtualAddress());
+                    gpu.list.SetComputeRootUnorderedAccessView(1, totals_gpu);
                     gpu.list.ExecuteIndirect(&sig, 1, &dst, 0, None, 0);
                     gpu.list.ResourceBarrier(&[uav_barrier()]);
                     gpu.list.ResourceBarrier(&[transition(&seen, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -3089,7 +4047,8 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 gpu.submit_and_wait();
                 // SAFETY: the list has run; mapped words.
                 let word = |i: usize| unsafe { back_ptr.cast::<u32>().add(i).read_volatile() };
-                assert_eq!([word(0), word(1), word(2)], [runs, runs - 1, runs - 1], "asked for {asked}, batched {batched}");
+                let total = |i: usize| unsafe { totals_ptr.cast::<u32>().add(i).read_volatile() };
+                assert_eq!([total(0), total(1), total(2)], [runs, runs - 1, runs - 1], "asked for {asked}, batched {batched}");
                 let wrong = (0..runs as usize).find(|&g| word(4 + g) != 1);
                 assert_eq!((wrong, word(4 + runs as usize)), (None, 0), "every group once, asked for {asked}");
             }
@@ -3329,6 +4288,375 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             // SAFETY: the list has run; a mapped buffer.
             let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
             assert_eq!(hits, expected, "every execution runs what it asked for");
+        }
+    }
+
+    /// Records clamped with a count buffer and executed with `max` records
+    /// asked for: only the records the count buffer names run, each once; a
+    /// count of zero runs none; a count past `max` runs no more than `max`.
+    /// The clamp leaves the source arguments as they were.
+    #[test]
+    fn host_indirect_count_buffer_bounds_commands() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader must compile");
+        let signature = one_argument(&host.device, 2, 12);
+        const RECORDS: u32 = 5;
+        const STRIDE: u32 = 12;
+        let groups = [1u32, 2, 3, 4, 5];
+        let total = groups.len() * STRIDE as usize;
+        let Some((src, src_ptr)) = host.shared_buffer(total as u64) else {
+            return;
+        };
+        let Some((count, count_ptr)) = host.shared_buffer(16) else {
+            return;
+        };
+        let Some((hits_buf, hits_ptr)) = host.shared_buffer(256) else {
+            return;
+        };
+        // SAFETY: a live buffer.
+        let hits_gpu = unsafe { hits_buf.GetGPUVirtualAddress() };
+        let mut source = vec![0xffu8; total];
+        for (i, &g) in groups.iter().enumerate() {
+            for (w, word) in [g, 1, 1].into_iter().enumerate() {
+                let at = i * STRIDE as usize + w * 4;
+                source[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        // SAFETY: the mapping holds `total` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), src_ptr, total) };
+        for (counted, expected) in [(3u32, 6u32), (0, 0), (RECORDS, 15), (7, 15)] {
+            // SAFETY: mapped buffers; nothing is running.
+            unsafe {
+                std::ptr::write_bytes(hits_ptr, 0, 256);
+                count_ptr.cast::<u32>().write_volatile(counted);
+            }
+            let scratch = bound(&list, (&src, 0), Some((&count, 0)), (2, STRIDE, RECORDS))
+                .expect("the records are bounded");
+            // SAFETY: an open list; the worker's root signature and
+            // pipeline; buffers the test holds until the list has run.
+            unsafe {
+                list.list.SetComputeRootSignature(&worker.root);
+                list.list.SetPipelineState(&worker.pso);
+                list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+                list.list.ExecuteIndirect(&signature, RECORDS, &scratch, 0, Some(&count), 0);
+            }
+            list.close();
+            host.execute(&[&list]);
+            list.reset();
+            // SAFETY: the list has run; a mapped word.
+            let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
+            assert_eq!(hits, expected, "count {counted} of {RECORDS} records run");
+        }
+        // SAFETY: the list has run; the mapping holds `total` bytes.
+        let after = unsafe { std::slice::from_raw_parts(src_ptr, total) };
+        assert_eq!(after, source.as_slice(), "the clamp leaves the source arguments as they were");
+    }
+
+    /// Sequential executions of records at different offsets of one buffer:
+    /// each record is clamped into offset 0 of the scratch buffer, the
+    /// scratch buffer moves from arguments back to unordered access for
+    /// each clamp, and every execution runs the record it was given, once.
+    /// The bytes between the records are not read and the source stays as
+    /// it was.
+    #[test]
+    fn host_indirect_records_run_from_their_own_offsets() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader must compile");
+        let signature = one_argument(&host.device, 2, 12);
+        // Three 32-byte records: the first three words are the dispatch, the
+        // rest sentinels that must come out as they went in.
+        const STEP: usize = 32;
+        let groups = [2u32, 3, 4];
+        let total = STEP * groups.len();
+        let Some((src, src_ptr)) = host.shared_buffer(total as u64) else {
+            return;
+        };
+        let Some((hits_buf, hits_ptr)) = host.shared_buffer(256) else {
+            return;
+        };
+        // SAFETY: a live buffer.
+        let hits_gpu = unsafe { hits_buf.GetGPUVirtualAddress() };
+        let mut source = vec![0u8; total];
+        for (i, &g) in groups.iter().enumerate() {
+            let words = [g, 1, 1, 0xdead_0000 | i as u32, 0, 0, 0, 0];
+            let at = i * STEP;
+            for (w, word) in words.into_iter().enumerate() {
+                source[at + w * 4..at + w * 4 + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        // SAFETY: the mapping holds `total` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(source.as_ptr(), src_ptr, total);
+            std::ptr::write_bytes(hits_ptr, 0, 256);
+        }
+        for i in 0..groups.len() {
+            let off = (i * STEP) as u64;
+            let scratch = bound(&list, (&src, off), None, (2, 12, 1)).expect("the record is bounded");
+            // SAFETY: an open list; the worker's root signature and
+            // pipeline; buffers the test holds until the list has run.
+            unsafe {
+                list.list.SetComputeRootSignature(&worker.root);
+                list.list.SetPipelineState(&worker.pso);
+                list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+                list.list.ExecuteIndirect(&signature, 1, &scratch, 0, None, 0);
+            }
+        }
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+        // SAFETY: the list has run; a mapped word.
+        let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
+        assert_eq!(hits, 2 + 3 + 4, "every record ran once, with its own groups");
+        // SAFETY: the list has run; the mapping holds `total` bytes.
+        let after = unsafe { std::slice::from_raw_parts(src_ptr, total) };
+        assert_eq!(after, source.as_slice(), "the clamp leaves the source as it was");
+    }
+
+    /// A batch keeps its records apart: two source buffers, records at
+    /// different offsets, each execution reading its own clamped record; a
+    /// place read again runs again. An empty batch (no job put in its table)
+    /// runs nothing, and the debug layer names no state mistake.
+    #[test]
+    fn host_indirect_batch_keeps_records_apart_and_runs_empty() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        let _ = host.log_messages();
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader must compile");
+        let signature = one_argument(&host.device, 2, 12);
+        let Some((a, a_ptr)) = host.shared_buffer(64) else {
+            return;
+        };
+        let Some((b, b_ptr)) = host.shared_buffer(64) else {
+            return;
+        };
+        // a: [2,1,1] at 0 and [3,1,1] at 32; b: [4,1,1] at 16. Everywhere
+        // else 0xffffffff, the most groups a dispatch would ask for if a
+        // record were read from the wrong place.
+        // SAFETY: mapped buffers of 64 bytes.
+        unsafe {
+            std::ptr::write_bytes(a_ptr, 0xff, 64);
+            std::ptr::write_bytes(b_ptr, 0xff, 64);
+            for (ptr, at, g) in [(a_ptr, 0usize, 2u32), (a_ptr, 32, 3), (b_ptr, 16, 4)] {
+                for (w, word) in [g, 1, 1].into_iter().enumerate() {
+                    (ptr as *mut u32).add(at / 4 + w).write_volatile(word);
+                }
+            }
+        }
+        let Some((hits_buf, hits_ptr)) = host.shared_buffer(256) else {
+            return;
+        };
+        // SAFETY: a live buffer.
+        let hits_gpu = unsafe { hits_buf.GetGPUVirtualAddress() };
+        // SAFETY: the mapping holds 256 bytes; nothing runs.
+        unsafe { std::ptr::write_bytes(hits_ptr, 0, 256) };
+        // An empty batch: its pass has no job to do.
+        {
+            let (_table, _scratch) = open_batch(&list, (1, &a), &[(2, b.clone())]).expect("a batch opens");
+            // SAFETY: an open list; the worker's root signature and pipeline.
+            unsafe {
+                list.list.SetComputeRootSignature(&worker.root);
+                list.list.SetPipelineState(&worker.pso);
+                list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+            }
+        }
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+        // SAFETY: the list has run; a mapped word.
+        assert_eq!(unsafe { (hits_ptr as *const u32).read_volatile() }, 0, "an empty batch runs nothing");
+        // One batch, three records of two copies, one of them read twice.
+        let (mut table, scratch) = open_batch(&list, (1, &a), &[(2, b.clone())]).expect("a batch opens");
+        // SAFETY: an open list; the worker's root signature and pipeline.
+        unsafe {
+            list.list.SetComputeRootSignature(&worker.root);
+            list.list.SetPipelineState(&worker.pso);
+            list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+        }
+        let places = [
+            table.place(1, 0, 2).expect("a place"),
+            table.place(2, 16, 2).expect("a place"),
+            table.place(1, 32, 2).expect("a place"),
+            table.place(1, 0, 2).expect("the same place again"),
+        ];
+        for at in places {
+            // SAFETY: an open list; the pass clamps the records before these run.
+            unsafe { list.list.ExecuteIndirect(&signature, 1, &scratch, at, None, 0) };
+        }
+        list.close();
+        assert_eq!(host.log_messages(), None, "the debug layer found an error");
+        host.execute(&[&list]);
+        list.reset();
+        // SAFETY: the list has run; a mapped word.
+        let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
+        assert_eq!(hits, 2 + 4 + 3 + 2, "each execution runs its own record");
+    }
+
+    /// The host command signatures: one for each argument kind the host runs
+    /// (draw, indexed draw, dispatch, mesh dispatch), made once and kept; a
+    /// type that is not one of the four is refused.
+    #[test]
+    fn host_indirect_signatures_cover_the_four_kinds() {
+        if super::host().is_none() {
+            return;
+        }
+        for (kind, stride) in [(0u32, 16u32), (1, 20), (2, 12), (10, 12)] {
+            let made = crate::draw::host_signature(kind, stride)
+                .unwrap_or_else(|| panic!("the signature of kind {kind}, stride {stride} is made"));
+            let again = crate::draw::host_signature(kind, stride).expect("the signature is kept");
+            assert_eq!(made.as_raw(), again.as_raw(), "kind {kind} is made once");
+        }
+        assert!(crate::draw::host_signature(9, 12).is_none(), "a type that is not one of the four is refused");
+    }
+
+    /// The indirect counters tell the stages apart: requests, validated
+    /// executions, records clamped, submitted executions by path, drops by
+    /// reason and clamp shader failures. A submitted execution is not
+    /// counted as completed.
+    #[test]
+    fn indirect_stats_tell_stages_apart_and_submitted_is_not_completed() {
+        use crate::indirect::stats::{self, Path, Reason};
+        let _ = stats::take();
+        stats::request();
+        stats::request();
+        stats::reject(Reason::Range);
+        stats::validated();
+        stats::clamped(4);
+        stats::submitted(Path::Single, false);
+        stats::submitted(Path::Window, true);
+        stats::submitted(Path::Batched, true);
+        stats::shader_failure();
+        let s = stats::take();
+        // Other tests running at the same time may add clamped records (they
+        // run clamps of their own); the rest only this test counts.
+        assert!(s.requests >= 2, "{s:?}");
+        assert!(s.validated >= 1, "{s:?}");
+        assert!(s.clamped >= 4, "{s:?}");
+        assert_eq!((s.individual, s.windowed, s.batched), (2, 1, 1), "{s:?}");
+        assert_eq!((s.submitted_draws, s.submitted_dispatches), (1, 2), "{s:?}");
+        assert_eq!(s.submitted(), 3, "{s:?}");
+        assert_eq!(s.of(Reason::Range), 1, "{s:?}");
+        assert_eq!(s.dropped(), 1, "{s:?}");
+        assert_eq!(s.shader_failures, 1, "{s:?}");
+        let line = s.line();
+        assert!(line.contains("2 requests"), "{line}");
+        assert!(line.contains("submitted (1 draws, 2 dispatches; recorded in lists, not GPU completions)"), "{line}");
+        assert!(line.contains("dropped (range 1)"), "{line}");
+        // Taken: the counters start again at zero.
+        let next = stats::take();
+        assert_eq!(next.requests, 0, "{next:?}");
+        assert_eq!(next.submitted(), 0, "{next:?}");
+        assert_eq!(next.dropped(), 0, "{next:?}");
+    }
+
+    /// A measurement, not a check: recording and running 256 single-record
+    /// indirect dispatches on the host's device, each record clamped on its
+    /// own against all 256 clamped in one batch. Run by name:
+    /// `... indirect::tests::measure_indirect_paths --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement on the card: run it by name with --ignored --nocapture"]
+    fn measure_indirect_paths() {
+        let Some(host) = super::host() else {
+            eprintln!("measure indirect: no host device");
+            return;
+        };
+        let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader must compile");
+        let signature = one_argument(&host.device, 2, 12);
+        const N: u32 = 256;
+        const STRIDE: u32 = 12;
+        const STEP: u32 = 32;
+        let total = N as usize * STEP as usize;
+        let Some((src, src_ptr)) = host.shared_buffer(total as u64) else {
+            return;
+        };
+        let Some((hits_buf, hits_ptr)) = host.shared_buffer(256) else {
+            return;
+        };
+        // SAFETY: a live buffer.
+        let hits_gpu = unsafe { hits_buf.GetGPUVirtualAddress() };
+        let mut source = vec![0u8; total];
+        for i in 0..N as usize {
+            for (w, word) in [1u32, 1, 1].into_iter().enumerate() {
+                let at = i * STEP as usize + w * 4;
+                source[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        // SAFETY: the mapping holds `total` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), src_ptr, total) };
+        let mut times: Vec<(bool, f64, f64)> = Vec::new();
+        for _ in 0..5 {
+            for batched in [false, true] {
+                // SAFETY: the mapping holds 256 bytes; the list has run.
+                unsafe { std::ptr::write_bytes(hits_ptr, 0, 256) };
+                let Ok(list) = host.new_list() else {
+                    return;
+                };
+                let t0 = std::time::Instant::now();
+                if batched {
+                    let (mut table, scratch) = open_batch(&list, (1, &src), &[]).expect("a batch opens");
+                    // SAFETY: an open list; the worker's root signature and
+                    // pipeline; buffers the test holds until the list has run.
+                    unsafe {
+                        list.list.SetComputeRootSignature(&worker.root);
+                        list.list.SetPipelineState(&worker.pso);
+                        list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+                    }
+                    for i in 0..N {
+                        let at = table.place(1, u64::from(i) * u64::from(STEP), 2).expect("a place");
+                        // SAFETY: as above.
+                        unsafe { list.list.ExecuteIndirect(&signature, 1, &scratch, at, None, 0) };
+                    }
+                } else {
+                    for i in 0..N {
+                        let off = u64::from(i) * u64::from(STEP);
+                        let scratch = bound(&list, (&src, off), None, (2, STRIDE, 1)).expect("bounded");
+                        // SAFETY: an open list; the worker's root signature
+                        // and pipeline after the clamp's own binding.
+                        unsafe {
+                            list.list.SetComputeRootSignature(&worker.root);
+                            list.list.SetPipelineState(&worker.pso);
+                            list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+                            list.list.ExecuteIndirect(&signature, 1, &scratch, 0, None, 0);
+                        }
+                    }
+                }
+                let record = t0.elapsed().as_secs_f64() * 1e3;
+                let t1 = std::time::Instant::now();
+                list.close();
+                host.execute(&[&list]);
+                let run = t1.elapsed().as_secs_f64() * 1e3;
+                // SAFETY: the list has run; a mapped word.
+                assert_eq!(unsafe { (hits_ptr as *const u32).read_volatile() }, N);
+                list.reset();
+                times.push((batched, record, run));
+            }
+        }
+        for batched in [false, true] {
+            let mut record: Vec<f64> = times.iter().filter(|t| t.0 == batched).map(|t| t.1).collect();
+            let mut run: Vec<f64> = times.iter().filter(|t| t.0 == batched).map(|t| t.2).collect();
+            record.sort_by(f64::total_cmp);
+            run.sort_by(f64::total_cmp);
+            let what = if batched { "one batch" } else { "each on its own" };
+            eprintln!(
+                "measure indirect: {N} dispatches, {what}: median record {:.2} ms ({:.1} us a record), submit and wait {:.2} ms, total {:.2} ms",
+                record[2],
+                record[2] * 1e3 / f64::from(N),
+                run[2],
+                record[2] + run[2],
+            );
         }
     }
 

@@ -415,18 +415,23 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         unsafe {
             list.list
                 .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
+            list.count_command();
             for (index, (of_written, _)) in through.parts.iter().enumerate() {
                 list.list
                     .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+                list.count_command();
             }
             list.list
                 .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
+            list.count_command();
             for (index, (_, of_read)) in through.parts.iter().enumerate() {
                 list.list
                     .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+                list.count_command();
             }
             list.list
                 .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+            list.count_command();
         }
         list.keep(&through.buffer);
     } else {
@@ -435,6 +440,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         // above are an explicit D3D12 reinterpret pair. Both resources
         // have already been transitioned to their respective copy states.
         unsafe { list.list.CopyResource(to, from) };
+        list.count_command();
     }
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
@@ -1009,6 +1015,7 @@ fn record_upload(
         };
         // SAFETY: an open list and a live texture.
         unsafe { list.list.ResourceBarrier(&[aliasing]) };
+        list.count_command();
     }
     crate::list::ensure_state(list, resource, COPY_DEST);
     // The staging/plane upload buffer lives until the list is reset.
@@ -1061,6 +1068,7 @@ fn record_upload(
         };
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        list.count_command();
     }
 }
 
@@ -1152,6 +1160,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
         };
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        list.count_command();
     }
 }
 
@@ -1220,6 +1229,7 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
             };
             // SAFETY: an open list; both locations name live resources.
             unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            list.count_command();
         }
     }
     // A new level without its zeros gets no tiles from this list: the

@@ -404,8 +404,9 @@ static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic:
 /// nothing happens; where memory was given back it is a page fault, and the
 /// device is lost. Both losses of 2026-11-25 were reads in memory given back
 /// seconds before (a block of textures; a list's scratch and a window of
-/// title memory). Kept are: empty blocks of textures ([`crate::pool`]) below
-/// 85 % of the card's budget, windows of title memory and staging buffers
+/// title memory). Kept are: empty blocks of textures ([`crate::pool`]) as
+/// many as [`crate::cardmem`] keeps (1 or 2 on a card with room, none near
+/// its target), windows of title memory and staging buffers
 /// for five minutes with 12 GiB of the PC's memory free, and 1 GiB of
 /// scratch chunks.
 pub(crate) fn keep_freed() -> bool {
@@ -470,6 +471,9 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
+    // The card's tier, before the switches: the card memory line and the
+    // pool limits below go by it (`crate::cardmem`).
+    crate::cardmem::tick();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -623,6 +627,162 @@ pub(crate) fn trail(what: impl FnOnce() -> String) {
         trail.pop_front();
     }
     trail.push_back(entry);
+}
+
+/// The most command lists and the most commands one `ExecuteCommandLists`
+/// call of a submission holds (`VICTORY_SUBMIT_LISTS`, default 16;
+/// `VICTORY_SUBMIT_COMMANDS`, default 4096); 0 for neither (the whole
+/// submission in one call). A submission larger than that goes to its queue
+/// in parts ([`Host::submit`], [`submit_cuts`]): the host makes a Metal 4
+/// commit of each call (D3DMetal), and a commit's wired memory grows with
+/// what it holds.
+fn submit_limits() -> (usize, u64) {
+    static LIMITS: OnceLock<(usize, u64)> = OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        let of = |name: &str, default: u64| {
+            std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default)
+        };
+        let most_lists = of("VICTORY_SUBMIT_LISTS", 16).min(usize::MAX as u64) as usize;
+        (most_lists, of("VICTORY_SUBMIT_COMMANDS", 4096))
+    })
+}
+
+/// Where the parts of a submission's command list array after the first
+/// start ([`Host::submit`]). `bounds`: run indices before which a part must
+/// start (the title's own cuts, `parts`); `firsts`: the index in the
+/// submission's lists where each run's lists start; `counts`: how many lists
+/// each run has there (its prelude, if any, and its own); `commands`: the
+/// commands recorded into each run. A part also ends at a run's end once it
+/// holds `most_lists` lists or `most_commands` commands (0: no limit); a run
+/// larger than a limit is a part of its own. Empty when one call takes all.
+fn submit_cuts(
+    bounds: &[usize],
+    firsts: &[usize],
+    counts: &[usize],
+    commands: &[u64],
+    most_lists: usize,
+    most_commands: u64,
+) -> Vec<usize> {
+    let mut cuts = Vec::new();
+    let (mut lists, mut cmds) = (0usize, 0u64);
+    let mut holds = false;
+    for i in 0..firsts.len() {
+        let bound = i > 0 && bounds.contains(&i);
+        let over = holds
+            && ((most_lists > 0 && lists + counts[i] > most_lists)
+                || (most_commands > 0 && cmds + commands[i] > most_commands));
+        if i > 0 && (bound || over) {
+            cuts.push(firsts[i]);
+            lists = 0;
+            cmds = 0;
+        }
+        lists += counts[i];
+        cmds += commands[i];
+        holds = true;
+    }
+    // Lists ahead of the first run (diagnostics) go in the part before it.
+    if bounds.first() == Some(&0) && firsts.first().is_some_and(|&first| first > 0) {
+        cuts.insert(0, firsts[0]);
+    }
+    cuts
+}
+
+/// Logs the size of a submission that goes to the queue in more than one
+/// `ExecuteCommandLists` call, or is large (8 lists or 1024 commands)
+/// ([`Host::submit`]): its lists, the commands recorded into its runs' host
+/// lists, and its parts. The first 16 such submissions are logged, then
+/// every 256th, and any that is larger than all before it: a world load's
+/// own is logged as it grows, however late it comes.
+fn log_submission(runs: usize, lists: usize, commands: u64, parts: usize) {
+    if parts <= 1 && lists < 8 && commands < 1024 {
+        return;
+    }
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static BEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, Ordering::Relaxed);
+    let was = BEST.fetch_max(commands, Ordering::Relaxed);
+    if seen >= 16 && !seen.is_multiple_of(256) && commands <= was {
+        return;
+    }
+    tracing::info!(
+        lists,
+        commands,
+        runs,
+        parts,
+        "a submission of {lists} lists and {commands} commands in {parts} ExecuteCommandLists calls"
+    );
+}
+
+#[cfg(test)]
+mod submit_tests {
+    use super::*;
+
+    /// Runs of the given list counts, one after another at the given starts.
+    fn at(counts: &[usize]) -> (Vec<usize>, Vec<usize>) {
+        let mut firsts = Vec::new();
+        let mut from = 0;
+        for &n in counts {
+            firsts.push(from);
+            from += n;
+        }
+        (firsts, counts.to_vec())
+    }
+
+    #[test]
+    fn a_submission_under_the_limits_is_one_call() {
+        let (firsts, counts) = at(&[2, 2, 2]);
+        assert!(submit_cuts(&[], &firsts, &counts, &[100, 100, 100], 16, 4096).is_empty());
+    }
+
+    #[test]
+    fn parts_end_at_run_boundaries_when_the_lists_limit_is_passed() {
+        let (firsts, counts) = at(&[2, 2, 2, 2, 2]);
+        // Four lists a part: runs 0 and 1, runs 2 and 3, run 4.
+        assert_eq!(submit_cuts(&[], &firsts, &counts, &[10; 5], 4, 0), vec![4, 8]);
+    }
+
+    #[test]
+    fn parts_end_at_run_boundaries_when_the_commands_limit_is_passed() {
+        let (firsts, counts) = at(&[2, 2, 2]);
+        // Run 0 holds 100; run 1 would make 150; run 1 holds 50, run 2
+        // would make 110.
+        assert_eq!(submit_cuts(&[], &firsts, &counts, &[100, 50, 60], 0, 100), vec![2, 4]);
+    }
+
+    #[test]
+    fn a_run_larger_than_a_limit_is_a_part_of_its_own() {
+        let (firsts, counts) = at(&[1, 9, 1]);
+        let commands = [10, 100, 10];
+        assert_eq!(submit_cuts(&[], &firsts, &counts, &commands, 4, 0), vec![1, 10]);
+        assert_eq!(submit_cuts(&[], &firsts, &counts, &commands, 0, 50), vec![1, 10]);
+    }
+
+    #[test]
+    fn title_cuts_and_full_parts_make_one_cut_together() {
+        let (firsts, counts) = at(&[2, 2, 2, 2]);
+        // The title cuts before run 1, where a part of two lists is full
+        // too (three lists a part): one cut there, not two; each run after
+        // is a part of its own.
+        assert_eq!(submit_cuts(&[1], &firsts, &counts, &[10; 4], 3, 0), vec![2, 4, 6]);
+    }
+
+    #[test]
+    fn no_limits_leave_the_titles_cuts() {
+        let (firsts, counts) = at(&[2, 2, 2]);
+        assert_eq!(submit_cuts(&[1, 2], &firsts, &counts, &[10; 3], 0, 0), vec![2, 4]);
+    }
+
+    #[test]
+    fn lists_before_the_first_run_stay_in_the_first_part() {
+        let (firsts, counts) = at(&[2, 2]);
+        let firsts: Vec<usize> = firsts.iter().map(|f| f + 1).collect();
+        assert_eq!(submit_cuts(&[], &firsts, &counts, &[10, 10], 2, 0), vec![3]);
+        // A cut before the first run (as the title gave it) puts the lists
+        // ahead of the run in a part of their own; without them it is none.
+        assert_eq!(submit_cuts(&[0], &firsts, &counts, &[10, 10], 0, 0), vec![1]);
+        let (firsts, counts) = at(&[2, 2]);
+        assert!(submit_cuts(&[0], &firsts, &counts, &[10, 10], 0, 0).is_empty());
+    }
 }
 
 /// What the submitting thread is doing (0 nothing: between submissions,
@@ -1374,6 +1534,10 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Commands recorded into the list since it was opened or last reset:
+    /// draws, dispatches, copies, clears, resolves, barriers and indirect
+    /// executions ([`HostList::count_command`]).
+    commands: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -1762,13 +1926,16 @@ impl PlanePass {
 /// heap, graphics root signature, pipeline, depth target, viewport,
 /// scissor and topology and puts none of them back: it is for a list that
 /// records nothing of the title's after it.
+/// Records the pass that turns the depth plane into the twin's pixels, and
+/// returns how many commands it recorded.
 fn record_plane_pass(
     list: &ID3D12GraphicsCommandList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
-) {
+) -> u64 {
+    let mut recorded = 0;
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
-        return;
+        return 0;
     };
     // SAFETY: live resources.
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
@@ -1782,7 +1949,7 @@ fn record_plane_pass(
         typed => typed,
     });
     let Some((root, pipeline)) = pass.pipeline(steps, format) else {
-        return;
+        return 0;
     };
     for slice in 0..u32::from(of.DepthOrArraySize) {
         for mip in 0..u32::from(of.MipLevels) {
@@ -1850,9 +2017,11 @@ fn record_plane_pass(
                 );
                 list.DrawInstanced(3, 1, 0, 0);
             }
+            recorded += 1;
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }
     }
+    recorded
 }
 
 /// Records into `list` the copy of a depth texture into its colour twin
@@ -1860,12 +2029,14 @@ fn record_plane_pass(
 /// copy states: whole textures of one size in one format family, which the
 /// host copies as they are; or, for the twin of a stencil plane, that plane
 /// alone, through the twin's buffer.
+/// Records the copy between a depth texture and its colour twin, and returns
+/// how many commands it recorded.
 fn record_twin_copy(
     list: &ID3D12GraphicsCommandList,
     depth: &ID3D12Resource,
     twin: &crate::resource::Twin,
     colour: bool,
-) {
+) -> u64 {
     let (from, to) = if colour {
         (depth, &twin.colour.texture)
     } else {
@@ -1884,14 +2055,14 @@ fn record_twin_copy(
     let Some(through) = &twin.through else {
         // SAFETY: an open list and two live textures.
         unsafe { list.CopyResource(to, from) };
-        return;
+        return 1;
     };
     // A stencil plane and its twin: each mip and slice of the plane goes
     // into the buffer, laid out as the host lays the plane out for copies,
     // and from the buffer into the other texture, whole subresources both
     // times. In the depth texture the stencil plane's subresources follow
     // the depth plane's; the twin has the one plane.
-    let Some(host) = host() else { return };
+    let Some(host) = host() else { return 0 };
     // SAFETY: a live texture.
     let of = unsafe { depth.GetDesc() };
     let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
@@ -1946,6 +2117,7 @@ fn record_twin_copy(
         }
         list.ResourceBarrier(&[transition(through, source, common)]);
     }
+    3 + 2 * u64::from(planes)
 }
 
 /// Whether device-removed data is on (`VICTORY_D3D12_DRED`, diagnostics
@@ -4550,6 +4722,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                commands: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -6102,13 +6275,18 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        // Per run: how many lists it puts in `lists` (its prelude, if it has
+        // one, and its own), for the parts the submission is sent in.
+        let mut counts: Vec<usize> = Vec::with_capacity(runs.len());
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
-            firsts.push(lists.len());
+            let from = lists.len();
+            firsts.push(from);
             if let Some(prelude) = list.prelude() {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
+            counts.push(lists.len() - from);
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -6177,19 +6355,37 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
+        // With the relay: the submission's place on the queue's line sits
+        // ahead of its lists and behind them (`span_lists`, diagnostics only).
+        #[cfg(feature = "diagnostics")]
+        if late && let Some([front, behind]) = self.span_lists() {
+            lists.insert(0, Some(front));
+            lists.push(Some(behind));
+            firsts.iter_mut().for_each(|first| *first += 1);
+        }
+        // The submission goes to the queue in parts ([`submit_cuts`]): at the
+        // title's cuts between parts (`parts`, sent ahead) and at run
+        // boundaries where a part holds as many lists or as many commands as
+        // [`submit_limits`] allow, so that each commit the host makes of a
+        // call holds less wired memory. One Signal follows all the parts.
+        let commands: Vec<u64> = runs.iter().map(|l| l.commands()).collect();
+        let (most_lists, most_commands) = submit_limits();
+        let cuts = submit_cuts(&parts, &firsts, &counts, &commands, most_lists, most_commands);
+        let calls = cuts.len() + 1;
+        let total: u64 = commands.iter().sum();
+        #[cfg(feature = "diagnostics")]
+        let timed = timing();
+        #[cfg(not(feature = "diagnostics"))]
+        let timed = false;
+        if late || !timed {
+            log_submission(runs.len(), lists.len(), total, calls);
+        }
         if late {
             *submitted += 1;
-            #[cfg(feature = "diagnostics")]
-            if let Some([front, behind]) = self.span_lists() {
-                lists.insert(0, Some(front));
-                lists.push(Some(behind));
-                firsts.iter_mut().for_each(|first| *first += 1);
-            }
-            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
+                for to in cuts.iter().copied().chain([lists.len()]) {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
                     from = to;
                 }
@@ -6226,26 +6422,73 @@ impl Host {
             working(was_working);
             return Some((submitted, sent));
         }
+        submitting(2, runs.len());
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() {
-            firsts
+        if timed {
+            let groups: Vec<&[Option<ID3D12CommandList>]> = firsts
                 .iter()
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
                 .map(|(&a, &b)| &lists[a..b])
-                .collect()
-        } else {
-            vec![&lists[..]]
-        };
-        #[cfg(not(feature = "diagnostics"))]
-        let groups = [&lists[..]];
-        submitting(2, runs.len());
-        for (i, group) in groups.iter().enumerate() {
+                .collect();
+            for (i, group) in groups.iter().enumerate() {
+                *submitted += 1;
+                let started = std::time::Instant::now();
+                // SAFETY: closed lists; the fence and event are ours.
+                unsafe {
+                    self.queue.ExecuteCommandLists(group);
+                    self.card_sent();
+                    let waited = self
+                        .queue
+                        .Signal(&self.fence, *submitted)
+                        .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                    crate::timeline::sent(sending, *submitted, stamp);
+                    match waited {
+                        Ok(()) => {
+                            working(false);
+                            let _card = crate::timeline::card_wait(Some(*submitted));
+                            WaitForSingleObject(self.event, INFINITE);
+                            stood(started);
+                            working(true);
+                        }
+                        Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
+                    }
+                }
+                // With timing on each group is one of `runs` (and the compare
+                // of copies in the card's memory, with the last): every
+                // command's time on the card goes to the sums by pipeline.
+                // SAFETY: a plain query.
+                let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
+                for (ms, op) in runs[i].slowest(frequency, usize::MAX) {
+                    crate::copystat::command_took(&op, ms);
+                }
+                // A submission of one list was never named here (`groups.len()
+                // > 1` was the test): the two 50 ms lists of the gameplay
+                // frame, each a submission of its own, printed nothing.
+                if started.elapsed() > std::time::Duration::from_millis(50) {
+                    // SAFETY: a plain query.
+                    let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
+                    let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
+                    tracing::warn!(ms = started.elapsed().as_millis(), commands, "slow host list");
+                    for (ms, op) in runs[i].slowest(frequency, 6) {
+                        tracing::warn!("slow list command, {ms:.1} ms: {op}");
+                    }
+                }
+                let _ = (i, started);
+            }
+        }
+        if !timed {
+            // The parts go to the queue one after another, then one Signal
+            // and one wait: the card runs them in the order they were made.
             *submitted += 1;
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                self.queue.ExecuteCommandLists(group);
+                let mut from = 0;
+                for to in cuts.iter().copied().chain([lists.len()]) {
+                    self.queue.ExecuteCommandLists(&lists[from..to]);
+                    from = to;
+                }
                 self.card_sent();
                 let waited = self
                     .queue
@@ -6265,31 +6508,7 @@ impl Host {
                     Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
                 }
             }
-            // With timing on each group is one of `runs` (and the compare
-            // of copies in the card's memory, with the last): every
-            // command's time on the card goes to the sums by pipeline.
-            #[cfg(feature = "diagnostics")]
-            if timing() {
-                // SAFETY: a plain query.
-                let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
-                for (ms, op) in runs[i].slowest(frequency, usize::MAX) {
-                    crate::copystat::command_took(&op, ms);
-                }
-            }
-            // A submission of one list was never named here (`groups.len()
-            // > 1` was the test): the two 50 ms lists of the gameplay
-            // frame, each a submission of its own, printed nothing.
-            #[cfg(feature = "diagnostics")]
-            if timing() && started.elapsed() > std::time::Duration::from_millis(50) {
-                // SAFETY: a plain query.
-                let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
-                let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
-                tracing::warn!(ms = started.elapsed().as_millis(), commands, "slow host list");
-                for (ms, op) in runs[i].slowest(frequency, 6) {
-                    tracing::warn!("slow list command, {ms:.1} ms: {op}");
-                }
-            }
-            let _ = (i, started);
+            let _ = started;
         }
         #[cfg(feature = "diagnostics")]
         if batch_timing() {
@@ -6810,6 +7029,7 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        self.commands.store(0, Ordering::Relaxed);
         self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -6844,6 +7064,27 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// Counts a command recorded into the list ([`HostList::commands`]): a
+    /// draw, a dispatch, a copy, a clear, a resolve, a barrier or an
+    /// indirect execution.
+    #[inline]
+    pub(crate) fn count_command(&self) {
+        self.count_commands(1);
+    }
+
+    /// Counts `n` commands recorded into the list ([`HostList::count_command`])
+    /// when one call records several.
+    #[inline]
+    pub(crate) fn count_commands(&self, n: u64) {
+        self.commands.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// How many commands were recorded into the list since it was opened or
+    /// last [`HostList::reset`] (those [`HostList::count_command`] counted).
+    pub(crate) fn commands(&self) -> u64 {
+        self.commands.load(Ordering::Relaxed)
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -6985,6 +7226,7 @@ impl HostList {
         );
         // SAFETY: an open list and a live texture retained in states.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
+        self.count_command();
         Some(before)
     }
 
@@ -7086,7 +7328,7 @@ impl HostList {
         let Some(plane) = &twin.plane else { return };
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
-        record_plane_pass(&self.list, &depth.texture, &plane.texture);
+        self.count_commands(record_plane_pass(&self.list, &depth.texture, &plane.texture));
         self.settle(plane, UNORDERED_ACCESS);
     }
 
@@ -7109,7 +7351,7 @@ impl HostList {
         };
         self.settle(from, COPY_SOURCE);
         self.settle(to, COPY_DEST);
-        record_twin_copy(&self.list, &depth.texture, twin, colour);
+        self.count_commands(record_twin_copy(&self.list, &depth.texture, twin, colour));
         self.settle(&twin.colour, UNORDERED_ACCESS);
     }
 
@@ -7168,7 +7410,7 @@ impl HostList {
         let wanted = std::mem::take(&mut self.deferred().back_wanted);
         for target in wanted {
             self.settle(&target.copy, COPY_SOURCE);
-            if let Some(back) = crate::texback::record(&self.list, target) {
+            if let Some(back) = crate::texback::record(self, target) {
                 self.deferred().texture_backs.push(back);
             }
         }
@@ -7270,7 +7512,7 @@ impl HostList {
                     list.ResourceBarrier(&to_copy);
                 }
                 for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
+                    let _ = record_twin_copy(list, &depth.texture, twin, *colour);
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
@@ -7644,12 +7886,15 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
+            self.count_command();
             list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            self.count_command();
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             )]);
+            self.count_command();
         }
     }
 
@@ -7673,12 +7918,15 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
+            self.count_command();
             self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+            self.count_command();
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_COMMON,
             )]);
+            self.count_command();
         }
     }
 
@@ -7745,6 +7993,7 @@ impl HostList {
             // SAFETY: an open list and live buffers this recording left in
             // `INDIRECT_ARGUMENT`.
             unsafe { self.list.ResourceBarrier(&barriers) };
+            self.count_command();
         }
     }
 
@@ -7770,6 +8019,7 @@ impl HostList {
         // SAFETY: an open list and a live buffer this recording left in
         // `INDIRECT_ARGUMENT`.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
+        self.count_command();
     }
 
     /// The state the list's indirect scratch buffer `scratch` is in at this
@@ -9180,7 +9430,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of an upload buffer.
-        let made = unsafe {
+        let made = crate::cardmem::retry_oom(|| unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -9195,7 +9445,7 @@ impl Host {
                     resident(&self.device, b)?;
                     b.Map(0, None, Some(&mut data))
                 })
-        };
+        });
         #[cfg(feature = "diagnostics")]
         if made.is_ok()
             && let Some(b) = &buffer
@@ -9342,6 +9592,12 @@ impl Meter {
         tracing::info!(
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
         );
+        // Once a second at most (this block only runs when a second has
+        // passed): the indirect execution path since the last time.
+        let indirect_stats = crate::indirect::stats::take();
+        if indirect_stats.requests > 0 {
+            tracing::info!("{}", indirect_stats.line());
+        }
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
@@ -9438,6 +9694,7 @@ impl Meter {
                 if let Some(host) = host() {
                     host.log_video_memory("at the monitor summary");
                 }
+                crate::cardmem::report("at the monitor summary");
             }
             let totals = crate::draw::recorded_commands();
             let commands: [u64; 3] = std::array::from_fn(|i| totals[i].wrapping_sub(self.recorded[i]));
@@ -10135,7 +10392,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
+        let made = crate::cardmem::retry_oom(|| unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -10151,7 +10408,7 @@ impl Host {
                     mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
-        };
+        });
         #[cfg(feature = "diagnostics")]
         if made.is_ok()
             && let Some(b) = &buffer
@@ -10275,7 +10532,7 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a device-local buffer.
-        let made = unsafe {
+        let made = crate::cardmem::retry_oom(|| unsafe {
             self.device.CreateCommittedResource(
                 &heap,
                 not_resident(),
@@ -10284,7 +10541,7 @@ impl Host {
                 None,
                 &mut buffer,
             )
-        };
+        });
         #[cfg(feature = "diagnostics")]
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());

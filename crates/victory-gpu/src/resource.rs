@@ -2334,7 +2334,7 @@ fn one_memory(uma: bool, local: u64, other: u64) -> bool {
 /// and the same budget (D3DMetal reports no UMA on Apple silicon, and both
 /// segments as the same budget on an 8 GB Mac).
 #[cfg(windows)]
-fn unified() -> bool {
+pub(crate) fn unified() -> bool {
     static UNIFIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if let Some(&unified) = UNIFIED.get() {
         return unified;

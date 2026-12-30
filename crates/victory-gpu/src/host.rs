@@ -494,6 +494,8 @@ fn sweep() {
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
+    // The pressure state and its cache policy, once a second (Part 6).
+    crate::mem::tick();
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
@@ -9631,6 +9633,7 @@ impl Meter {
         }
         crate::shadow::exact_line(frames);
         crate::shadow::memory_line();
+        crate::mem::line();
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);

@@ -4,6 +4,228 @@ Notable changes to this tree. Versions follow semantic versioning; the
 workspace version is the version of `victory.exe`. Each milestone produces a
 semantic-versioned GitHub release with build artifacts.
 
+## [0.5.0] — 2026-12-30 — Part 6: Adaptive Memory Management
+
+Version 0.4.0 is the previous tag. This tree has no v0.6.x tag or release (the
+task suggested continuing a v0.6.x line), so the next version after 0.4.0 is
+0.5.0. The change is backward compatible: the card-memory budget is not
+lowered, the existing window cache and defaults stay, and adaptive accounting,
+pressure states, admission and cache policies are added over them, so the
+minor component increases.
+
+### Changed
+
+- `victory-gpu/src/shadow.rs`: every new allocation asks `mem::reserve` first
+  (never on a cache hit or a slot-pool reuse) and reports its event: whole
+  host copies (`decide`, Essential host), window host buffers (`loose_in`,
+  Essential host unless taken from the slot pool), view copies (`exact`,
+  Cached host), by-address copies (`by_address`, Optional host, twice the
+  length: the CPU side plus the visible buffer) and the opt-in card sides
+  (Optional: GPU for card copies, mapped and card windows; host for two-sided
+  windows). Admission covers these shadow/card allocations only; host-texture
+  copies, texture/staging pool blocks and other resource allocations keep
+  their existing budgets and gauges and do not call `reserve`. A refused reservation returns the existing
+  recoverable `None`/failure path. The optional card-side reservations are
+  taken before their gauges are incremented, so a refusal leaves the gauge
+  untouched.
+- `copies_whole` uses the pressure state's `whole_copy_least` (16/8/4/4 MiB)
+  instead of the fixed 16 MiB. `cardmem`'s budget and target are not changed.
+- Slot pool: `slot_pool_cap` follows the state's cap (8/4/2/0, absolute
+  ceiling 8); the new `slot_pool_trim(most)` releases buffers over a cap at
+  once (locked, buffers dropped outside the lock); `slot_pool_stats` and
+  `cached_windows` read the pool and table for the diagnostics.
+- `let_go_idle` (the existing `VICTORY_SWEEP` idle sweep) now refuses dirty
+  windows (`dirty_without_writeback`: pending write-back or a before-snapshot)
+  as well as held ones, and retires through `retire_window`.
+- `shadow::drop`, `by_address`, `decide` and the card-window paths add the
+  CPU-side ("shared") buffer bytes of carded copies and windows to the new
+  `CARD_STAGING` gauge; `shadow::drop` subtracts card gauges saturating (test
+  fixtures build `Card` directly without these gauges). `retire_window` and
+  the RAII `RetiredWindow` keep a retired buffer's capacity in
+  `PENDING_RETIRED` until `host::retire` drops it after the submission
+  watermark (no global GPU synchronisation).
+- `host::sweep` calls `mem::tick` once a second (after `residency::refresh`);
+  `host::Meter::frame` calls `mem::line` after `shadow::memory_line`.
+  `resource::unified` is `pub(crate)`; `lib.rs` declares `mod mem`.
+
+### Added
+
+- `victory-gpu/src/mem.rs`: unified accounting in disjoint buckets
+  (`Accounted`: `host_shadow`, `card_copies`, `card_twins`, `card_staging`,
+  `host_textures`, `staging_pool`, `slot_pool`, `texture_pool`).
+  `pending_retired` is the part of the live shadow buckets retired and
+  awaiting GPU completion, reported apart and not added again in `committed()`
+  or the unified percent. A carded shadow's visible buffer is counted once
+  under the GPU (`ALLOCATED` less the visible card sides is `host_shadow`);
+  totals use checked adds and report overflow instead of wrapping. A 64-entry
+  event ring records alloc, free, reuse, evict, reclaim and refuse events with
+  their owner category, written only on real allocations/frees/evictions/
+  reclaims/refusals (shadow, card, pool and admission events; host-texture
+  copies have no event hook). GPU render targets, compute and indirect
+  resources, pipelines and GPU textures have no bucket here; they enter
+  pressure and limits only through the system's card count (`cardmem::Figures`).
+- Pressure (`Pressure::Normal`, `Elevated`, `High`, `Critical`) from several
+  signals: card budget use by the system's count, accounted unified total
+  against physical memory (where `resource::unified`), `residency::pressured`,
+  RAM shortfall (`resource::ram_excess_now`) and `residency::critical_commit`.
+  Percent signals use hysteresis (`Marks`); a fall also needs five consecutive
+  lower one-second observations (`settle`, four seconds of de-bounce), so a
+  flickering floor cannot flap the state; a rise is taken at once. Environment thresholds:
+  `VICTORY_MEM_ELEVATED_PCT` (65), `VICTORY_MEM_HIGH_PCT` (78),
+  `VICTORY_MEM_CRITICAL_PCT` (88), `VICTORY_MEM_HYSTERESIS` (5) points,
+  `VICTORY_MEM_RAM_CRITICAL_MB` (256), and `VICTORY_MEM_RESERVE_MB` (default
+  physical total/8, clamped 256 MiB–2 GiB; 0–8192). Marks are clamped and
+  ordered; non-default marks are logged once. Transitions log both directions
+  with the signals.
+- Policies (`Policy`, one per state, all used by real code): whole-copy least
+  16/8/4/4 MiB; slot-pool cap 8/4/2/0; pressure eviction none / 8 s / 1.5 s /
+  any age, up to 8/16/32 windows per sweep; empty texture and staging pools
+  trimmed each sweep only in Critical; admission class gates: Elevated
+  refuses Optional over 64 MiB; High refuses Optional, Cached over 16 MiB and
+  Temporary over 8 MiB; Critical refuses Cached, Optional and Temporary
+  (Essential, Pending and Frequent pass).
+- `mem::reserve(space, need, bytes, what)` / `Ticket` / `Book`: admission and
+  outstanding reservations under one mutex against accounted memory plus
+  reservations and the pressure policy. The host limit is physical memory
+  (`GlobalMemoryStatusEx`) less the reserve for ordinary work; Essential and
+  Pending may use the reserve up to physical memory (no deadlock for a
+  machine already over target). GPU-space requests also pass the card target
+  (budget for Essential/Pending) using the system's `Figures`. Requests over
+  `i64::MAX` are refused as Overflow. Only a Budget or CardBudget refusal
+  tries one bounded reclamation pass (retried once only when bytes were
+  released at once); Policy and Overflow refusals do not reclaim. A refusal is
+  a recoverable `Refusal`; the first 16 and every 64th log the exact resource,
+  size, need class, space, reason, pressure state and card figures.
+- `shadow::evict_pressure(max_idle_ms, any_age, most)`: LRU eviction of cached
+  windows held only by the table (`Arc` count 1, one host reference), not
+  invalidated, not in place, not dirty/pending; chosen under one write lock,
+  marked invalidated, counted, and retired through the submission watermark
+  so holders and GPU work keep their bytes and no invalidated window is
+  handed out. `busy`/pinned windows and dirty data are preserved. The table's
+  lock is tried (`try_write`), not waited for: a refusal raised inside
+  `loose_in` already holds it, and blocking there would deadlock; when the
+  table is busy the pass evicts nothing.
+- `mem::line()`: once-a-second `adaptive memory:` line (only when its key
+  changed; the key includes state, percent, committed and separate host/GPU
+  reservations, transitions, admissions, rejections, evictions and bytes,
+  reclaimed bytes, failed reclamations, cached windows and bytes, pooled
+  buffers): pressure state, thresholds, transitions, accounted host and GPU
+  buckets, of which retired, reservations, window cache and slot pool,
+  evictions, reclaimed bytes/passes/failed attempts, admissions/attempts/
+  rejections by reason/deferred, admission latency and host shadow buffer
+  allocation latency (shared-buffer alloc+map), events, and the system card
+  budget/target/in-use count named "system count, not a wired-memory
+  measurement". `shadow memory:` is unchanged.
+- Tests in `mem::tests`: disjoint buckets and no double count; threshold
+  table and hysteresis and settle; multiple signals, floors and configured
+  marks; policies changing real decisions per state; GPU admission against
+  card target and reservations; concurrent reservations preventing
+  overcommit and releasing on drop; refusals counted by reason; Critical
+  reclaim releasing caches and counting failed attempts; ignored
+  `measure_adaptive_memory`. New device tests in `shadow::shadow_memory_tests`
+  cover pressure changing whole-copy limits, LRU/reference/dirty-aware
+  eviction (including that pending retired is not double-counted in
+  `committed`), a 64-window stress holding dirty and in-use windows valid, and
+  a limited budget refusing a window recoverably and recovering, also under
+  Elevated pressure inside `find` (which holds the window table lock) without
+  a deadlock. 8 `mem` tests
+  pass (1 ignored by default), 55 `shadow::` tests pass (2 ignored),
+  `residency::` 3, `cardmem::tests` 8, `pool::tests` 7; `cargo clippy` reports
+  0 warnings. `cargo fmt --check` on the new `mem.rs` passes; the rest of the
+  tree has pre-existing formatting differences and was not reformatted.
+
+### Measurements (D3DMetal device under Wine)
+
+- `measure_adaptive_memory` (ignored by default, final run): accounting
+  snapshot 21 ns/call (20,000 calls); admission core (`Book`, no lock/system
+  query) 7 ns per reserve+release; real `reserve`+release of 64 KiB 2.48 µs
+  per call (256/256 admitted). 16 fresh 4 MiB windows: 743.3 µs each under
+  Wine (range 709–1,311 µs across runs), a reused window hit 0.036 µs (2,000
+  hits); 64 MiB materialised. The final accounting print: host 69,632 KiB
+  (57,344 KiB of it pending retired, reported apart and not added again),
+  committed 69,632 KiB. NORMAL and HIGH evicted 0 (fresh windows kept);
+  CRITICAL evicted 14 windows (57,344 KiB), keeping 2 held windows; one
+  evicted window rematerialised later (4 MiB churn, 3 cached after); after
+  the submission watermark 8 buffers (32,768 KiB) were pooled and a CRITICAL
+  reclaim pass released them at once; evictions totalled 15 (61,440 KiB),
+  reclaimed 32,768 KiB in 1 pass, 0 failed reclamation attempts.
+- Final Wine title run, 240 s, final build after all Part 6 fixes (D3DMetal,
+  direct launch): stayed on the startup screen at 30.0 fps (13 draws a frame)
+  for the run. Pressure: NORMAL -> ELEVATED once (22:39:40, 15 % card use,
+  host pressured, RAM short 0 MB, 2,159 MB available), then ELEVATED for the
+  rest; no CRITICAL this run. 8 admissions of 8 attempts, 0 refusals,
+  0 evictions, 0 invalidated windows, 8 windows cached (32 MiB), 0 allocation
+  failures, 0 reclamation passes (no CRITICAL). Last adaptive line: accounted
+  host 987 MB (32 MB shadow, 891 MB host textures, 64 MB staging pool),
+  GPU 640 MB (texture pool), of which 0 MB retired, 0 MB reserved; system
+  card count in use up to 2,021 MB of the 5,461 MB budget (target 5,120 MB);
+  admission mean 51.12 µs (max 350 µs), shadow allocation mean 1,197.1 µs
+  (max 3,705 µs); 8 events recorded. Registered title buffers 1,049,661 KiB;
+  live shadow buffers peaked at 8 (32,768 KiB); 178,176 KiB logical served by
+  ranges of the one large buffer; 0 mesh shader errors. The run did not reach
+  the scene change or a playable world.
+- Earlier Wine title runs: a 240 s run of the same policy before the
+  accounting/deadlock fixes reached CRITICAL at RAM short 411 MB and returned
+  to ELEVATED 9 s later (3 transitions; the five-tick fall de-bounce held it
+  through a short dip), 8/8 admissions, 8 windows (32 MiB), reclaimed 448 MB
+  in 3 passes from empty pools, accounted host 829 MB (32 MB shadow, 797 MB
+  host textures), GPU 512 MB (texture pool), system card count up to
+  1,876 MB, admission mean 57.62 µs, shadow allocation mean 1,095.1 µs. A
+  240 s run before `settle` stayed at 30 fps with 5 transitions (CRITICAL at
+  RAM short 663 MB, and again at 591 MB with critical commit), 8/8 admissions,
+  8 windows (32 MiB), reclaimed 384 MB in 3 passes, system card count up to
+  2,132 MB, admission mean 74.12 µs. A 420 s run before `settle` showed 15
+  transitions, several 1 s apart (RAM shortfall / critical commit flickering),
+  9 admissions of 9, 9 windows (40 MiB), reclaimed 256 MB in 2 passes. A
+  300 s run with the two-tick `settle` still had 37 transitions because 1–3 s
+  RAM-shortfall gaps (0 <-> ~416 MB) fell and rose again; the five-tick
+  de-bounce was adopted after it. None reached the scene change.
+- Part 5 baseline (240 s, previous tag v0.4.0): live shadow peaked at
+  179,433 KiB with 32 windows cached, 36 windows materialised, 3 spans,
+  0 allocation failures, 114,336 window requests; it reached a scene change
+  only in its final seconds (1.05 GiB registered) and ended at 0.3–1.4 fps
+  with 11 mesh shader compile failures, before a playable world. The Part 6
+  runs stayed on the startup screen (1,049,661 KiB registered, up to 9
+  windows / 40,960 KiB live) and did not reach that scene change, so the
+  before/after scene peaks are not comparable.
+
+### Limits
+
+- Accounted bytes are Elvora's own counters (allocated capacity, disjoint
+  buckets for shadow memory, host texture copies, the staging/slot/texture
+  pools and retired shadows reported apart), not measured resident or wired
+  memory. Render targets, compute/indirect resources, pipelines and GPU
+  textures are not bucketed; they enter pressure and limits only through the
+  system's card count. `mem::reserve` is called by the shadow and card-side
+  allocations above, not by host-texture copies, pool blocks or those other
+  resources. No Metal wired-memory measurement is available through D3DMetal;
+  `recommendedMaxWorkingSetSize` and the system card count are named as the
+  system's figures, not the kernel's `maxWired`. The 4.5 GB host copy, 6.2 GB card, 713 MB host
+  texture, 384 MB pool, 1.4 GB RAM shortfall and `required > max` baselines
+  were not reproduced in-game: the Wine runs never reached the playable world
+  or the Prestream stage, and no `required > max` error was observed in them.
+- The memory-pressure state only takes effect through the allocation and
+  cache paths above. `Need::Frequent` and `Need::Temporary` are admission
+  classes exercised by tests and ready for callers; the existing allocators
+  pass Essential, Cached and Optional. Card-side copies (`VICTORY_CARD_BUFFERS=0`
+  turns them off; they are also skipped while `cardmem` denies copies) and
+  the opt-in card windows/bars (`VICTORY_CARD_WINDOWS_MB`,
+  `VICTORY_WINDOWS_BAR_MB`) held 0 MB in the title runs; their admission
+  reservation is in place and a refusal leaves their gauges untouched.
+- Event-ring entries name the owner category and bytes, not per-allocation
+  addresses. The event ring, diagnostics line and snapshot are bounded;
+  `reserve` calls `GlobalMemoryStatusEx` and the pool/table try-locks on a
+  cache miss, not on a hit or per draw.
+- The percent signals use hysteresis and every fall waits five consecutive
+  one-second ticks (`settle`, four seconds), but the RAM-shortfall and
+  critical-commit floors are still measured once a second: a floor that
+  stays high for one tick raises the state at once (a 1-tick spike raises
+  CRITICAL for at least four seconds); a floor that stays lower for five
+  ticks lowers it. The de-bounce was tuned from the Wine runs (5, 15 and 37
+  transitions before it; 3 in the final run).
+- No command-list splitting (Part 7), cross-queue crash recovery (Part 8) or
+  unified GPU diagnostics beyond memory instrumentation (Part 9) is added.
+
 ## [0.4.0] — 2026-12-30 — Part 5: 4 MiB Windowed Shadow Memory
 
 Version 0.3.0 is the previous tag; this tree has no v0.6.x line. Large title

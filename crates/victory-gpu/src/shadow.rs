@@ -333,7 +333,9 @@ pub(crate) fn memory_line() {
 
 /// A shared host buffer of `size` bytes, counting an allocation failure.
 fn shared(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let began = std::time::Instant::now();
     let made = host.shared_buffer(size);
+    crate::mem::note_alloc_us(began.elapsed().as_micros() as u64);
     if made.is_none() {
         stats::alloc_failed();
     }
@@ -371,11 +373,18 @@ fn slot_pool_take(len: u64) -> Option<Pooled> {
     Some(slot)
 }
 
+/// The most slot buffers kept now: the pressure state's cap under the
+/// absolute ceiling of [`SLOT_POOL_MOST`] (0 in `CRITICAL`: freed buffers are
+/// released instead of pooled).
+fn slot_pool_cap() -> usize {
+    crate::mem::policy().slot_pool_most.min(SLOT_POOL_MOST)
+}
+
 /// Keeps a released window host buffer of `len` bytes for reuse, if the pool
 /// has room; false when the caller must release it.
 fn slot_pool_give(buffer: ID3D12Resource, data: *mut u8, len: u64) -> bool {
     let mut pool = SLOT_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    if pool.len() >= SLOT_POOL_MOST {
+    if pool.len() >= slot_pool_cap() {
         return false;
     }
     pool.push(Pooled { buffer, data, len });
@@ -384,9 +393,27 @@ fn slot_pool_give(buffer: ID3D12Resource, data: *mut u8, len: u64) -> bool {
 }
 
 /// Pooled slot buffers now: how many, and their bytes.
-fn slot_pool_stats() -> (u64, u64) {
+pub(crate) fn slot_pool_stats() -> (u64, u64) {
     let pool = SLOT_POOL.lock().unwrap_or_else(|e| e.into_inner());
     (pool.len() as u64, pool.iter().map(|slot| slot.len).sum())
+}
+
+/// Drops pooled slot buffers over `most` (the pressure state's cap), newest
+/// kept; returns how many went and their bytes. The buffers are released
+/// here, outside the pool's lock.
+pub(crate) fn slot_pool_trim(most: usize) -> (u64, u64) {
+    let gone: Vec<Pooled> = {
+        let mut pool = SLOT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() <= most {
+            return (0, 0);
+        }
+        let n = pool.len() - most;
+        let gone: Vec<Pooled> = pool.drain(..n).collect();
+        let bytes: u64 = gone.iter().map(|slot| slot.len).sum();
+        SLOT_POOL_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+        gone
+    };
+    (gone.len() as u64, gone.iter().map(|slot| slot.len).sum())
 }
 
 /// (Tests) Drops every pooled slot buffer, so tests see a known pool.
@@ -839,6 +866,38 @@ pub(crate) fn copies_bytes_now() -> u64 {
     LIVE[1].load(Ordering::Relaxed)
 }
 
+/// Bytes of the CPU-side ("shared") buffers of copies and windows whose
+/// visible side is in the card's memory. Counted with the card copies, not
+/// in [`ALLOCATED`] (which is the visible buffers).
+static CARD_STAGING: AtomicU64 = AtomicU64::new(0);
+
+/// Takes `bytes` off a gauge without wrapping at 0.
+fn sub_gauge(counter: &AtomicU64, bytes: u64) {
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(bytes)));
+}
+
+/// For the unified accounting (`crate::mem`): allocated capacity of live
+/// shadow buffers, card-side copies (card windows and mapped windows too),
+/// their "before" twins, and the CPU-side ("shared") buffers of copies and
+/// windows whose visible side is on the card. The first two overlap (the
+/// card sides are part of the capacity); `mem` divides them into disjoint
+/// buckets.
+pub(crate) fn account_raw() -> [u64; 4] {
+    [
+        ALLOCATED.load(Ordering::Relaxed),
+        CARD_BYTES[0].load(Ordering::Relaxed)
+            + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
+            + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed),
+        CARD_BYTES[1].load(Ordering::Relaxed),
+        CARD_STAGING.load(Ordering::Relaxed),
+    ]
+}
+
+/// Bytes of the visible buffers of live shadow copies and windows now.
+pub(crate) fn live_allocated_now() -> u64 {
+    ALLOCATED.load(Ordering::Relaxed)
+}
+
 /// The bytes of the hashes kept on the card for a copy of `size` bytes: 16
 /// for each 64 KiB piece (a copy that does not start on a piece boundary
 /// has one piece more).
@@ -943,12 +1002,18 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
+    // A card side is optional (the copy stays in the PC's memory without
+    // one): optional class, GPU space. Reserved before the gauge is taken,
+    // so a refusal leaves the gauge untouched.
+    let _admitted = crate::mem::reserve(crate::mem::Space::Gpu, crate::mem::Need::Optional, size, "card copy").ok()?;
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     }
     let buffer = host.uav_buffer(size);
-    if buffer.is_none() {
+    if buffer.is_some() {
+        crate::mem::event(crate::mem::EventKind::Alloc, crate::mem::Owner::CardSide, size);
+    } else {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
     buffer
@@ -994,8 +1059,10 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    let _admitted = crate::mem::reserve(crate::mem::Space::Host, crate::mem::Need::Optional, size, "window two-sided host buffer").ok()?;
     let (buffer, _) = shared(host, size)?;
     WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
+    crate::mem::event(crate::mem::EventKind::Alloc, crate::mem::Owner::CardSide, size);
     Some(buffer)
 }
 
@@ -1033,6 +1100,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     {
         return None;
     }
+    let _admitted = crate::mem::reserve(crate::mem::Space::Gpu, crate::mem::Need::Optional, size, "mapped window on the card").ok()?;
     if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
@@ -1040,6 +1108,8 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let made = host.mapped_card_buffer(size, true);
     if made.is_none() {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+    } else {
+        crate::mem::event(crate::mem::EventKind::Alloc, crate::mem::Owner::CardSide, size);
     }
     made
 }
@@ -1072,12 +1142,15 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     {
         return None;
     }
+    let _admitted = crate::mem::reserve(crate::mem::Space::Gpu, crate::mem::Need::Optional, size, "window card side").ok()?;
     if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
     }
     let buffer = host.uav_buffer(size);
-    if buffer.is_none() {
+    if buffer.is_some() {
+        crate::mem::event(crate::mem::EventKind::Alloc, crate::mem::Owner::CardSide, size);
+    } else {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
     }
     buffer
@@ -3038,15 +3111,23 @@ impl Drop for Shadow {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
-            if window {
-                WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
-            } else {
-                CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
-            }
+            // Tests build copies with a card side directly (not through the
+            // allocators that add these gauges): saturate instead of wrapping
+            // the accounting.
+            sub_gauge(
+                if window { &WINDOW_CARD_BYTES } else { &CARD_BYTES[0] },
+                card.size,
+            );
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
-                CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
+                sub_gauge(&CARD_BYTES[1], card_hash_bytes(card.size));
             }
+            sub_gauge(&CARD_STAGING, card.size);
         }
+        crate::mem::event(
+            crate::mem::EventKind::Free,
+            if window { crate::mem::Owner::ShadowWindow } else { crate::mem::Owner::ShadowWhole },
+            self.capacity,
+        );
     }
 }
 
@@ -3350,6 +3431,38 @@ pub(crate) fn window_use() -> [u64; 8] {
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
+/// Whether a copy has shader writes not yet copied back to title memory: a
+/// pending range to write back, or a before-snapshot taken for one. Such a
+/// copy is dirty: its bytes in title memory are older than the copy's, and
+/// it is never evicted until they are written back.
+fn dirty_without_writeback(shadow: &Shadow) -> bool {
+    !shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        || shadow.before.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// A retired shadow buffer whose capacity stays counted as pending in
+/// `crate::mem` until the submission watermark drops it.
+struct RetiredWindow(Arc<Shadow>);
+
+impl Drop for RetiredWindow {
+    fn drop(&mut self) {
+        crate::mem::pending_retired_gone(self.0.capacity);
+    }
+}
+
+/// Retires a copy or window through `host::retire` (never a global sync: it
+/// drops when the submission watermark passes), counting its capacity as
+/// pending until then. A placement in place owns no allocation: it is not
+/// counted.
+fn retire_window(shadow: Arc<Shadow>) {
+    if shadow.place.is_some() {
+        crate::host::retire(shadow);
+        return;
+    }
+    crate::mem::pending_retired_add(shadow.capacity);
+    crate::host::retire(RetiredWindow(shadow));
+}
+
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     let gone: Vec<Arc<Shadow>> = {
@@ -3364,6 +3477,7 @@ pub(crate) fn let_go_idle() {
             .iter()
             .filter(|(_, s)| {
                 Arc::strong_count(s) == 1
+                    && !dirty_without_writeback(s)
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
             })
@@ -3384,8 +3498,112 @@ pub(crate) fn let_go_idle() {
         stats::invalidated(shadow.len);
         // Nothing runs now and nothing names it: freed at once unless a
         // submission is running after all.
-        crate::host::retire(shadow);
+        retire_window(shadow);
     }
+}
+
+/// Pressure eviction of the window cache (`crate::mem`): up to `most`
+/// cached windows, least recently used first, that nothing holds or needs:
+/// - only the table holds the window (`Arc::strong_count == 1`) and only
+///   the window holds its buffer (`host::references == 1`): no list, slot
+///   or pass keeps it;
+/// - no shader writes are pending and no before-snapshot exists
+///   ([`dirty_without_writeback`]): dirty data is never discarded;
+/// - not invalidated, not in place;
+/// - `any_age`, or idle for `max_idle_ms` and 4 frames.
+///
+/// Every key of a chosen window leaves the table under one write lock and
+/// the window is marked invalidated (never handed out as valid again)
+/// before it is retired through the submission watermark
+/// ([`retire_window`]). Its buffer then goes to the slot pool (if the
+/// state's cap has room) or is released. Returns `(windows, logical bytes)`.
+///
+/// The table's lock is tried, not waited for: an admission refusal that runs
+/// from inside `loose_in` already holds it, and blocking there would
+/// deadlock; when the table is busy this pass evicts nothing.
+pub(crate) fn evict_pressure(max_idle_ms: u64, any_age: bool, most: usize) -> (u64, u64) {
+    if most == 0 {
+        return (0, 0);
+    }
+    const IDLE_FRAMES: u64 = 4;
+    let gone: Vec<Arc<Shadow>> = {
+        let Ok(mut map) = LOOSE.try_write() else {
+            return (0, 0);
+        };
+        if map.is_empty() {
+            return (0, 0);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut pick: Vec<(u64, (u64, u64))> = Vec::new();
+        for (key, s) in map.iter() {
+            if s.place.is_some()
+                || s.invalidated.load(Ordering::Relaxed)
+                || Arc::strong_count(s) != 1
+                || crate::host::references(&s.buffer) != 1
+                || dirty_without_writeback(s)
+            {
+                continue;
+            }
+            let used = s.used.load(Ordering::Relaxed);
+            if !any_age && !crate::host::long_ago(used, max_idle_ms, IDLE_FRAMES) {
+                continue;
+            }
+            if seen.insert(Arc::as_ptr(s) as usize) {
+                pick.push((used, *key));
+            }
+        }
+        // Least recently used first (the moment packs the frame in the high
+        // half and tenths of a second in the low half); ties by address.
+        pick.sort_unstable_by_key(|&(used, key)| (used, key));
+        pick.truncate(most);
+        let chosen: std::collections::HashSet<(u64, u64)> = pick.iter().map(|&(_, key)| key).collect();
+        let chosen_ptrs: std::collections::HashSet<usize> = map
+            .iter()
+            .filter(|(key, _)| chosen.contains(key))
+            .map(|(_, s)| Arc::as_ptr(s) as usize)
+            .collect();
+        let keys: Vec<(u64, u64)> = map
+            .iter()
+            .filter(|(_, s)| chosen_ptrs.contains(&(Arc::as_ptr(s) as usize)))
+            .map(|(key, _)| *key)
+            .collect();
+        let mut gone: Vec<Arc<Shadow>> = Vec::new();
+        let mut gone_ptrs = std::collections::HashSet::new();
+        for key in keys {
+            if let Some(shadow) = map.remove(&key)
+                && gone_ptrs.insert(Arc::as_ptr(&shadow) as usize)
+            {
+                gone.push(shadow);
+            }
+        }
+        gone
+    };
+    let mut bytes = 0u64;
+    for shadow in &gone {
+        shadow.invalidated.store(true, Ordering::Relaxed);
+        LET_GO[0].fetch_add(1, Ordering::Relaxed);
+        LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+        stats::invalidated(shadow.len);
+        bytes = bytes.saturating_add(shadow.len);
+    }
+    let n = gone.len() as u64;
+    for shadow in gone {
+        retire_window(shadow);
+    }
+    (n, bytes)
+}
+
+/// Windows cached in the window table now, and their logical bytes (each
+/// copy once: a window may stand under several keys).
+pub(crate) fn cached_windows() -> (u64, u64) {
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let mut seen = std::collections::HashSet::new();
+    let bytes: u64 = loose
+        .values()
+        .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
+        .map(|s| s.len)
+        .sum();
+    (seen.len() as u64, bytes)
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -3393,17 +3611,7 @@ pub(crate) fn let_go_idle() {
 /// buffers kept for reuse and the bytes they reserve.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 6] {
-    let (windows, window_bytes) = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        // Each copy once: a window may stand under several keys.
-        let mut seen = std::collections::HashSet::new();
-        let bytes: u64 = loose
-            .values()
-            .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
-            .map(|s| s.len)
-            .sum();
-        (seen.len() as u64, bytes)
-    };
+    let (windows, window_bytes) = cached_windows();
     let (kept, kept_bytes) = {
         let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         (pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum::<u64>())
@@ -5472,7 +5680,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         );
         for shadow in gone {
             stats::invalidated(shadow.len);
-            crate::host::retire(shadow);
+            retire_window(shadow);
         }
     }
 }
@@ -5518,7 +5726,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     for shadow in gone {
         shadow.invalidated.store(true, Ordering::Relaxed);
         stats::invalidated(shadow.len);
-        crate::host::retire(shadow);
+        retire_window(shadow);
     }
     n
 }
@@ -5602,7 +5810,11 @@ const LARGE: u64 = 16 << 20;
 /// buffers, large ones while the card is over its target or RAM is short
 /// (`denied`), and large ones with `VICTORY_SHADOW_WHOLE=1`.
 fn copies_whole(len: u64, denied: bool) -> bool {
-    len < LARGE || (whole_buffers() && !denied)
+    // The pressure state's whole-copy limit (16/8/4/4 MiB, `mem::Policy`):
+    // the larger the pressure, the smaller the buffers still copied whole;
+    // `VICTORY_SHADOW_WHOLE=1` restores whole copies until the card is over
+    // its target or RAM is short.
+    len < crate::mem::policy().whole_copy_least || (whole_buffers() && !denied)
 }
 
 /// What a title buffer is served as ([`decide`]).
@@ -5720,9 +5932,13 @@ fn decide(key: (u64, usize), entry: &mut Entry) -> Option<Served> {
         entry.shadow = Some(shadow.clone());
         return Some(Served::Whole(shadow));
     }
+    // Admission: a whole host copy is essential active rendering work; a
+    // refusal is recoverable (`None`, the ask is refused as before).
+    let _admitted = crate::mem::reserve(crate::mem::Space::Host, crate::mem::Need::Essential, size, "title buffer copy").ok()?;
     let (buffer, data) = shared(host, size)?;
     crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
     stats::whole_made(size);
+    crate::mem::event(crate::mem::EventKind::Alloc, crate::mem::Owner::ShadowWhole, size);
     // A big one, with `cards`: shaders get a buffer in the card's own
     // memory, and the one just made is the CPU's side.
     let (buffer, card) = match card_for(size) {
@@ -5733,6 +5949,7 @@ fn decide(key: (u64, usize), entry: &mut Entry) -> Option<Served> {
                 len,
                 "a buffer's host copy is in the card's memory"
             );
+            CARD_STAGING.fetch_add(size, Ordering::Relaxed);
             let card = Card {
                 staging: buffer,
                 before: Mutex::default(),
@@ -6084,6 +6301,17 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         mb.unwrap_or(4096) << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    // Optional and reconstructable from title memory: refused under HIGH and
+    // CRITICAL pressure (`None`, the caller keeps going without it).
+    // Two buffers of `len` at most (the CPU side and the visible side, the
+    // latter in the PC's or the card's memory): reserve both up front.
+    let _admitted = crate::mem::reserve(
+        crate::mem::Space::Host,
+        crate::mem::Need::Optional,
+        len.saturating_mul(2),
+        "by-address copy (CPU side and visible buffer)",
+    )
+    .ok()?;
     let (staging, data) = shared(host, len)?;
     let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
         host.uav_buffer(len)
@@ -6098,6 +6326,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
     // (Counted down with the windows' on the card when it goes.)
     WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    CARD_STAGING.fetch_add(len, Ordering::Relaxed);
+    crate::mem::event(crate::mem::EventKind::Alloc, crate::mem::Owner::CardSide, len);
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len, len);
@@ -6247,7 +6477,7 @@ fn loose_in(parent: Option<(usize, u64)>, address: u64, end: u64, unsized_ask: b
             if let Some(gone) = map.remove(&key) {
                 gone.invalidated.store(true, Ordering::Relaxed);
                 stats::invalidated(gone.len);
-                crate::host::retire(gone);
+                retire_window(gone);
             }
         }
         map.insert((start, len), shadow.clone());
@@ -6273,6 +6503,7 @@ fn loose_in(parent: Option<(usize, u64)>, address: u64, end: u64, unsized_ask: b
         shadow.parent = parent;
         let shadow = Arc::new(shadow);
         stats::materialised(len);
+        crate::mem::event(crate::mem::EventKind::Alloc, crate::mem::Owner::CardSide, len);
         if len > grid {
             stats::span(len);
         }
@@ -6285,6 +6516,14 @@ fn loose_in(parent: Option<(usize, u64)>, address: u64, end: u64, unsized_ask: b
     // rather than allocating a new host buffer.
     let pooled = slot_pool_take(len);
     let from_pool = pooled.is_some();
+    // Admission for a new host buffer (a pooled buffer is reuse, no new
+    // bytes); a refusal is recoverable (`None`). Kept until the window is
+    // counted, so the reservation covers the gap.
+    let _admitted = if pooled.is_none() {
+        Some(crate::mem::reserve(crate::mem::Space::Host, crate::mem::Need::Essential, len, "shadow window").ok()?)
+    } else {
+        None
+    };
     let (buffer, data) = match pooled {
         Some(slot) => (slot.buffer, slot.data),
         None => shared(host, len)?,
@@ -6295,6 +6534,7 @@ fn loose_in(parent: Option<(usize, u64)>, address: u64, end: u64, unsized_ask: b
     let (buffer, card) = match window_card_for(len) {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
+            CARD_STAGING.fetch_add(len, Ordering::Relaxed);
             let card = Card {
                 staging: buffer,
                 before: Mutex::default(),
@@ -6323,6 +6563,9 @@ fn loose_in(parent: Option<(usize, u64)>, address: u64, end: u64, unsized_ask: b
     stats::materialised(len);
     if from_pool {
         stats::slot_reused(len);
+        crate::mem::event(crate::mem::EventKind::Reuse, crate::mem::Owner::ShadowWindow, len);
+    } else {
+        crate::mem::event(crate::mem::EventKind::Alloc, crate::mem::Owner::ShadowWindow, len);
     }
     if len > grid {
         stats::span(len);
@@ -6393,11 +6636,17 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         });
     }
     let host = host()?;
-    let (buffer, data) = shared(host, len.next_multiple_of(256))?;
+    let size = len.next_multiple_of(256);
+    // View copies are a cache (made when views fall off their copy's
+    // elements, dropped when many and idle): cached class, refused under
+    // HIGH and CRITICAL pressure with the caller keeping its buffer's copy.
+    let _admitted = crate::mem::reserve(crate::mem::Space::Host, crate::mem::Need::Cached, size, "view copy").ok()?;
+    let (buffer, data) = shared(host, size)?;
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
+    crate::mem::event(crate::mem::EventKind::Alloc, crate::mem::Owner::ShadowView, size);
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len, len.next_multiple_of(256)));
+    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len, size));
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
@@ -7405,6 +7654,283 @@ mod shadow_memory_tests {
             after.pooled,
             s1.copied_bytes + s2.copied_bytes >> 10
         );
+    }
+
+    /// The pressure state changes the real whole-copy decision: a 6 MiB title
+    /// buffer is copied whole in NORMAL (limit 16 MiB) and served by 4 MiB
+    /// windows in HIGH (limit 4 MiB).
+    #[test]
+    fn pressure_changes_whole_copy_limit() {
+        if host().is_none() || whole_buffers() {
+            return;
+        }
+        let len = 6usize << 20;
+        let mem = title_memory(len, 21);
+        let start = mem as u64;
+        const RES: usize = 0x4c8f_6101;
+        register(RES, start, len as u64);
+        {
+            let _normal = crate::mem::force_pressure(Some(crate::mem::Pressure::Normal));
+            let _ = stats::take();
+            let whole = find(start + 0x1000, 0x1000).expect("a whole copy");
+            assert!(!whole.window, "NORMAL copies a 6 MiB buffer whole");
+            assert!(
+                Arc::ptr_eq(&whole, &find(start + 0x2000, 0x1000).expect("the same copy")),
+                "the buffer keeps its whole copy"
+            );
+            assert_eq!(stats::take().whole_made, 1);
+        }
+        unregister(RES, start);
+        crate::host::retire_all();
+        // The same buffer again, under HIGH pressure: the whole-copy limit
+        // is 4 MiB, so the 6 MiB buffer is served as windows.
+        register(RES, start, len as u64);
+        {
+            let _high = crate::mem::force_pressure(Some(crate::mem::Pressure::High));
+            let _ = stats::take();
+            let first = find(start + 0x1000, 0x1000).expect("a window");
+            assert!(first.window, "HIGH serves a 6 MiB buffer by windows");
+            assert_eq!(first.span().0, start & !(window() - 1));
+            let s = stats::take();
+            assert_eq!(s.whole_made, 0, "no whole copy under HIGH");
+            assert_eq!(s.materialised, 1);
+        }
+        unregister(RES, start);
+        crate::host::retire_all();
+        slot_pool_clear();
+        free_memory(mem);
+    }
+
+    /// Pressure eviction is least-recently-used and reference-, COM- and
+    /// dirty-aware: in-use windows (an Arc held, a buffer reference held), a
+    /// window with a pending shader write and one with a before-snapshot
+    /// stay cached; evicted windows leave the table (never handed out
+    /// again), count as pending until the submission watermark passes, and
+    /// their buffers go to the slot pool (trimmed to 0 here releases them).
+    #[test]
+    fn pressure_eviction_is_lru_reference_and_dirty_aware() {
+        if host().is_none() || whole_buffers() {
+            return;
+        }
+        let _normal = crate::mem::force_pressure(Some(crate::mem::Pressure::Normal));
+        let grid = window();
+        let len = 48usize << 20;
+        let mem = title_memory(len, 22);
+        let start = mem as u64;
+        const RES: usize = 0x4c8f_6102;
+        register(RES, start, len as u64);
+        slot_pool_clear();
+        let _ = stats::take();
+        let base = (start + grid - 1) & !(grid - 1);
+        let at = |i: u64| base + i * grid + 0x2000;
+        let files: Vec<Arc<Shadow>> = (0..8u64).map(|i| find(at(i), 0x1000).expect("a window")).collect();
+        assert!(files.iter().all(|w| w.window && w.len == grid));
+        // Distinct last-used moments, oldest first (0 oldest .. 7 newest).
+        let now = crate::host::moment();
+        for (i, w) in files.iter().enumerate() {
+            w.used.store(now.saturating_sub((8 - i as u64) * 100), Ordering::Relaxed);
+        }
+        // 0 free (table only); 1 held by the CPU (Arc); 2 held by a slot or
+        // list (COM reference on its buffer); 3 dirty (pending shader write);
+        // 4 dirty (before-snapshot); 5..7 free and younger.
+        let held = files[1].clone();
+        let com = files[2].buffer.clone();
+        files[3].pending.lock().unwrap_or_else(|e| e.into_inner()).push((0, 0x1000));
+        *files[4].before.lock().unwrap_or_else(|e| e.into_inner()) = Some(vec![0u8; 0x1000]);
+        drop(files);
+        // Two oldest evictable windows: 0 first, then 5 (1..4 protected).
+        let (went, bytes) = evict_pressure(0, true, 2);
+        assert_eq!((went, bytes), (2, 2 * grid));
+        assert!(peek(at(0), 0x1000).is_none(), "window 0 (LRU) left the table");
+        assert!(peek(at(5), 0x1000).is_none(), "window 5 was next after the protected ones");
+        for i in [1u64, 2, 3, 4, 6, 7] {
+            let w = peek(at(i), 0x1000).unwrap_or_else(|| panic!("window {i} stays cached"));
+            assert!(!w.invalidated(), "window {i} not invalidated");
+        }
+        assert_eq!(stats::take().invalidated, 2);
+        // A new ask in an evicted cell makes a fresh valid window.
+        {
+            let fresh = find(at(0), 0x1000).expect("a fresh window");
+            assert!(fresh.window && !fresh.invalidated());
+        }
+        assert_eq!(stats::take().materialised, 1);
+        // The two retired windows' capacity is pending until the watermark,
+        // and pending retired is part of the live buckets, not added again.
+        let acct = crate::mem::accounted();
+        assert!(acct.pending_retired >= 2 * grid, "retired windows are counted as pending: {}", acct.pending_retired);
+        assert_eq!(
+            acct.committed(),
+            Some(acct.host_total().unwrap() + acct.gpu_total().unwrap()),
+            "pending retired is not double-counted in committed"
+        );
+        // Holds released, dirty writes written back: every remaining cached
+        // window is evictable now (2's COM reference dropped too).
+        drop(held);
+        drop(com);
+        for i in [3u64, 4] {
+            let w = peek(at(i), 0x1000).expect("a cached window");
+            w.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            *w.before.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        let before = cached_windows().0;
+        let (went, bytes) = evict_pressure(0, true, 64);
+        assert_eq!(went, before, "all remaining cache windows evicted once holds and dirty data are gone");
+        assert!(bytes >= before * grid);
+        assert_eq!(cached_windows().0, 0);
+        // Nothing held the retired buffers: after the watermark passes, the
+        // pending gauge is back to 0 and the buffers are pooled (cap 8 in
+        // NORMAL; some may have been released beyond it).
+        crate::host::retire_all();
+        assert_eq!(crate::mem::accounted().pending_retired, 0);
+        let (pooled, pooled_bytes) = slot_pool_stats();
+        assert!(pooled > 0 && pooled <= 8, "evicted buffers go to the slot pool: {pooled}");
+        assert!(pooled_bytes >= pooled * grid);
+        // CRITICAL's cap of 0 releases them; trimming drops every pooled buffer.
+        let (trimmed, trimmed_bytes) = slot_pool_trim(0);
+        assert_eq!(trimmed, pooled);
+        assert!(trimmed_bytes >= pooled * grid);
+        assert_eq!(slot_pool_stats(), (0, 0));
+        unregister(RES, start);
+        crate::host::retire_all();
+        free_memory(mem);
+    }
+
+    /// Admission is recoverable: a window over the (test) budget is refused
+    /// with `None`, not a driver failure; raising the budget lets the same
+    /// ask make its window, and a refusal event is recorded.
+    #[test]
+    fn limited_budget_refuses_a_window_recoverably_and_recovers() {
+        if host().is_none() || whole_buffers() {
+            return;
+        }
+        let _normal = crate::mem::force_pressure(Some(crate::mem::Pressure::Normal));
+        let len = 24u64 << 20;
+        let start = 0x7f20_4000_0000u64;
+        const RES: usize = 0x4c8f_6103;
+        register(RES, start, len);
+        slot_pool_clear();
+        let _ = stats::take();
+        let committed = crate::mem::accounted().committed().expect("accounting does not overflow");
+        {
+            let _budget = crate::mem::force_budget(Some(crate::mem::BudgetOverride {
+                limits: crate::mem::Limits {
+                    host_soft: Some(committed),
+                    host_hard: Some(committed),
+                },
+                unified: true,
+                figures: None,
+            }));
+            // Under pressure a refusal inside `find` (which holds the window
+            // table's lock) must not re-enter that lock through reclamation.
+            {
+                let _elevated = crate::mem::force_pressure(Some(crate::mem::Pressure::Elevated));
+                assert!(
+                    find(start + 0x1000, 0x1000).is_none(),
+                    "a window over the budget is refused under pressure without a deadlock"
+                );
+            }
+            assert!(matches!(crate::mem::pressure(), crate::mem::Pressure::Normal));
+            assert!(find(start + 0x1000, 0x1000).is_none(), "a window over the budget is refused");
+            assert!(
+                crate::mem::reserve(crate::mem::Space::Host, crate::mem::Need::Essential, 4 << 20, "test window").is_err(),
+                "a direct reservation over the budget is refused"
+            );
+            assert!(
+                crate::mem::accounted().committed().unwrap() <= committed,
+                "a refusal allocates nothing (reclamation may lower the total)"
+            );
+        }
+        assert_eq!(stats::take().alloc_failed, 0, "the refusal is admission, not a failed driver allocation");
+        assert_eq!(stats::take().materialised, 0);
+        assert!(
+            crate::mem::recent_events().iter().any(|e| e.kind == crate::mem::EventKind::Refuse),
+            "the refusal is in the event ring"
+        );
+        {
+            let _budget = crate::mem::force_budget(Some(crate::mem::BudgetOverride {
+                limits: crate::mem::Limits {
+                    host_soft: Some(committed + WINDOW),
+                    host_hard: Some(committed + WINDOW),
+                },
+                unified: true,
+                figures: None,
+            }));
+            let w = find(start + 0x1000, 0x1000).expect("a window once the budget allows it");
+            assert!(w.window && !w.invalidated());
+        }
+        assert_eq!(stats::take().materialised, 1);
+        unregister(RES, start);
+        crate::host::retire_all();
+        slot_pool_clear();
+        let _ = stats::take();
+    }
+
+    /// Stress over many asks with repeated pressure evictions: every window
+    /// `find` hands out is valid and holds the title's bytes, held and dirty
+    /// windows are never evicted, and once holds and dirty data are gone
+    /// every cached window is evicted and its allocation accounted.
+    #[test]
+    fn pressure_stress_holds_dirty_and_in_use_windows_valid() {
+        if host().is_none() || whole_buffers() {
+            return;
+        }
+        let _normal = crate::mem::force_pressure(Some(crate::mem::Pressure::Normal));
+        let len = 64usize << 20;
+        let mem = title_memory(len, 23);
+        let start = mem as u64;
+        const RES: usize = 0x4c8f_6104;
+        register(RES, start, len as u64);
+        slot_pool_clear();
+        let grid = window();
+        let base = (start + grid - 1) & !(grid - 1);
+        let ask = |cell: u64| base + cell * grid + 0x1000;
+        let mut held: Vec<Arc<Shadow>> = Vec::new();
+        let mut dirty: Vec<Arc<Shadow>> = Vec::new();
+        let mut last: Option<Arc<Shadow>> = None;
+        for round in 0..64u64 {
+            let cell = round % 16;
+            let w = find(ask(cell), 0x800).expect("a window under stress");
+            assert!(w.window && !w.invalidated(), "round {round}: find returned a valid window");
+            let copied = w.update(ask(cell) as usize, 0x800);
+            assert!(copied >= 0x800, "round {round}: the window was brought up to date");
+            let off = (ask(cell) - w.start) as usize;
+            // SAFETY: inside the window's host buffer and the title allocation.
+            let got = unsafe { std::slice::from_raw_parts(w.data.add(off), 0x800) };
+            let want = unsafe { std::slice::from_raw_parts(ask(cell) as *const u8, 0x800) };
+            assert_eq!(got, want, "round {round}: window bytes match title memory");
+            if round % 8 == 0 && held.len() < 4 {
+                held.push(w.clone());
+            }
+            if round % 8 == 4 && dirty.len() < 4 {
+                w.pending.lock().unwrap_or_else(|e| e.into_inner()).push((0, 0x100));
+                dirty.push(w.clone());
+            }
+            last = Some(w);
+            if round % 4 == 3 {
+                evict_pressure(0, true, 64);
+                for h in held.iter().chain(dirty.iter()) {
+                    assert!(!h.invalidated(), "round {round}: an in-use or dirty window was evicted");
+                }
+                for d in &dirty {
+                    assert!(dirty_without_writeback(d), "round {round}: dirty data is still pending");
+                }
+            }
+        }
+        drop(last);
+        for d in &dirty {
+            d.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        drop(held);
+        drop(dirty);
+        let (went, _) = evict_pressure(0, true, 64);
+        assert!(went >= 1);
+        assert_eq!(cached_windows().0, 0, "every cache window evictable once nothing holds it or is dirty");
+        crate::host::retire_all();
+        assert_eq!(crate::mem::accounted().pending_retired, 0);
+        unregister(RES, start);
+        crate::host::retire_all();
+        slot_pool_clear();
+        free_memory(mem);
     }
 }
 

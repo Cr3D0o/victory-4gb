@@ -565,6 +565,12 @@ fn bury_lag() -> u64 {
     })
 }
 
+/// (Tests) Drops everything waiting for a submission that has now finished.
+#[cfg(test)]
+pub(crate) fn retire_all() {
+    bury(u64::MAX);
+}
+
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
@@ -9624,6 +9630,7 @@ impl Meter {
             tracing::info!("{}", ambient_stats.line());
         }
         crate::shadow::exact_line(frames);
+        crate::shadow::memory_line();
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);

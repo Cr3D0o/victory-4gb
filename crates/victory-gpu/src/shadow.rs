@@ -1,19 +1,36 @@
 //! Host copies of title buffers (decision 0007, step 3 and "Copies of title
 //! memory"). Title buffers are title memory, which the host GPU cannot
-//! read, so a buffer a draw uses gets a persistent host buffer of its size
-//! on first use (system memory shaders may also write), and the ranges each
-//! submission reads (vertex, index and constant data, buffer views) are
-//! brought up to date from title memory before it runs: the 64 KiB pages
-//! the title wrote since they were last copied ([`crate::watch`]: write
-//! watching, or read-only guards on physical-page views), all of it where
-//! neither works. A title GPU address inside the buffer is the same offset
-//! in its copy. Ranges shaders write go back to title memory after the
-//! submission ([`Shadow::gpu_writes`]).
+//! read. A shadow is either a whole host copy of a small title buffer or a
+//! window of a large one:
+//!
+//! - Small buffers (below [`LARGE`], 16 MiB) get a persistent host buffer of
+//!   their size on first use (system memory shaders may also write), as
+//!   before.
+//! - Large buffers are not copied whole. Their metadata stays in [`BUFFERS`]
+//!   (address, length, whether ranges serve it) and the ranges asked of them
+//!   are served by the existing window mechanism ([`loose`]): 4 MiB cells on
+//!   the title's address space, or the grid [`window`] names, materialised
+//!   on demand per range (`find`, `find_view`) and reused while a list or a
+//!   slot holds them. `crate::inplace` still opens title memory in place
+//!   where it can. `VICTORY_SHADOW_WHOLE=1` restores whole copies for large
+//!   buffers (comparison only). A buffer served by ranges is remembered per
+//!   buffer (`Entry::windows`): once served so, it stays so for its life.
+//!
+//! A title GPU address inside a copy or window is the same offset in it
+//! (plus the heap bias in place). The ranges each submission reads (vertex,
+//! index and constant data, buffer views) are brought up to date from title
+//! memory before it runs: the 64 KiB pages the title wrote since they were
+//! last copied ([`crate::watch`]: write watching, or read-only guards on
+//! physical-page views), all of it where neither works. Ranges shaders write
+//! go back to title memory after the submission ([`Shadow::gpu_writes`]).
+//!
+//! Part 5 (4 MiB windowed access) builds on the same windows: a window is
+//! already the unit of allocation, refresh, keep and release; it needs a
+//! fixed 4 MiB slot and a remap on a miss rather than a new copy per range.
 //!
 //! shortcut: only the ranges draws are known to read are brought up to
 //! date (vertex and index buffer views, constant buffers in tables, root
-//! descriptors, buffer views in tables); buffers read through directly
-//! indexed heaps keep what their first use copied.
+//! descriptors, buffer views in tables).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -23,6 +40,193 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
+
+/// Counters and gauges of the shadow-memory architecture ([`memory_line`]).
+/// Logical sizes (the title buffers) and allocated host capacity are kept
+/// apart: no resident-memory reading is made or claimed here.
+pub(crate) mod stats {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static LOGICAL: AtomicU64 = AtomicU64::new(0);
+    static RANGE_BUFFERS: AtomicU64 = AtomicU64::new(0);
+    static LOGICAL_RANGES: AtomicU64 = AtomicU64::new(0);
+    static WHOLE_MADE: AtomicU64 = AtomicU64::new(0);
+    static WHOLE_BYTES: AtomicU64 = AtomicU64::new(0);
+    static RANGE_ASKS: AtomicU64 = AtomicU64::new(0);
+    static MATERIALISED: AtomicU64 = AtomicU64::new(0);
+    static MATERIALISED_BYTES: AtomicU64 = AtomicU64::new(0);
+    static REUSED: AtomicU64 = AtomicU64::new(0);
+    static INVALIDATED: AtomicU64 = AtomicU64::new(0);
+    static INVALIDATED_BYTES: AtomicU64 = AtomicU64::new(0);
+    static RELEASED_BYTES: AtomicU64 = AtomicU64::new(0);
+    static ALLOC_FAILED: AtomicU64 = AtomicU64::new(0);
+
+    /// A title buffer of `len` bytes is registered.
+    pub(super) fn registered(len: u64) {
+        LOGICAL.fetch_add(len, Relaxed);
+    }
+
+    /// A registered title buffer is gone: `ranged` when ranges served it.
+    pub(super) fn unregistered(len: u64, ranged: bool) {
+        LOGICAL.fetch_sub(len, Relaxed);
+        if ranged {
+            LOGICAL_RANGES.fetch_sub(len, Relaxed);
+        }
+    }
+
+    /// A title buffer of `len` bytes is served by ranges, not a whole copy.
+    pub(super) fn range_buffer(len: u64) {
+        RANGE_BUFFERS.fetch_add(1, Relaxed);
+        LOGICAL_RANGES.fetch_add(len, Relaxed);
+    }
+
+    /// A range-served title buffer of `len` bytes was promoted to a whole
+    /// copy (asked through a root view: no length).
+    pub(super) fn unrange_buffer(len: u64) {
+        LOGICAL_RANGES.fetch_sub(len, Relaxed);
+    }
+
+    /// A whole host copy of `bytes` was allocated for a title buffer.
+    pub(super) fn whole_made(bytes: u64) {
+        WHOLE_MADE.fetch_add(1, Relaxed);
+        WHOLE_BYTES.fetch_add(bytes, Relaxed);
+    }
+
+    /// An ask of a range-served buffer went to its windows.
+    pub(super) fn range_ask() {
+        RANGE_ASKS.fetch_add(1, Relaxed);
+    }
+
+    /// A window host buffer of `bytes` was materialised.
+    pub(super) fn materialised(bytes: u64) {
+        MATERIALISED.fetch_add(1, Relaxed);
+        MATERIALISED_BYTES.fetch_add(bytes, Relaxed);
+    }
+
+    /// A window already materialised served an ask.
+    pub(super) fn reused() {
+        REUSED.fetch_add(1, Relaxed);
+    }
+
+    /// A window of `bytes` was forgotten by the tables (idle, its buffer
+    /// gone, or in place let go).
+    pub(super) fn invalidated(bytes: u64) {
+        INVALIDATED.fetch_add(1, Relaxed);
+        INVALIDATED_BYTES.fetch_add(bytes, Relaxed);
+    }
+
+    /// `bytes` of host shadow buffer were dropped.
+    pub(super) fn released(bytes: u64) {
+        RELEASED_BYTES.fetch_add(bytes, Relaxed);
+    }
+
+    /// A host shadow buffer was not allocated.
+    pub(super) fn alloc_failed() {
+        ALLOC_FAILED.fetch_add(1, Relaxed);
+    }
+
+    /// Deltas since the last take, and the live gauges at the time of it.
+    #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+    pub(crate) struct Stats {
+        pub(crate) range_buffers: u64,
+        pub(crate) whole_made: u64,
+        pub(crate) whole_bytes: u64,
+        pub(crate) range_asks: u64,
+        pub(crate) materialised: u64,
+        pub(crate) materialised_bytes: u64,
+        pub(crate) reused: u64,
+        pub(crate) invalidated: u64,
+        pub(crate) invalidated_bytes: u64,
+        pub(crate) released_bytes: u64,
+        pub(crate) alloc_failed: u64,
+        /// Logical bytes of registered title buffers now.
+        pub(crate) logical_bytes: u64,
+        /// Logical bytes of the title buffers served by ranges now.
+        pub(crate) range_logical_bytes: u64,
+        /// Whole copies, windows and view copies alive now.
+        pub(crate) live_copies: u64,
+        /// Their allocated host capacity now (sum of their buffer widths).
+        pub(crate) live_allocated: u64,
+    }
+
+    impl Stats {
+        /// Whether anything happened since the last take.
+        pub(crate) fn any(&self) -> bool {
+            self.range_buffers + self.whole_made + self.range_asks + self.materialised + self.reused + self.invalidated + self.alloc_failed > 0
+        }
+
+        /// One line: logical sizes and allocated host capacity are named apart.
+        pub(crate) fn line(&self) -> String {
+            format!(
+                "shadow memory: {} title buffers newly served by ranges; now {} KiB logical served by ranges of {} KiB registered; \
+                 {} whole copies made ({} KiB allocated); {} range asks of range-served buffers, {} windows materialised ({} KiB allocated), \
+                 {} window hits reused, {} invalidated ({} KiB); {} KiB released; {} allocation failures; live shadow buffers {} ({} KiB allocated, not resident)",
+                self.range_buffers,
+                self.range_logical_bytes >> 10,
+                self.logical_bytes >> 10,
+                self.whole_made,
+                self.whole_bytes >> 10,
+                self.range_asks,
+                self.materialised,
+                self.materialised_bytes >> 10,
+                self.reused,
+                self.invalidated,
+                self.invalidated_bytes >> 10,
+                self.released_bytes >> 10,
+                self.alloc_failed,
+                self.live_copies,
+                self.live_allocated >> 10,
+            )
+        }
+    }
+
+    /// The counters since the last call; the gauges as they are now.
+    pub(crate) fn take() -> Stats {
+        Stats {
+            range_buffers: RANGE_BUFFERS.swap(0, Relaxed),
+            whole_made: WHOLE_MADE.swap(0, Relaxed),
+            whole_bytes: WHOLE_BYTES.swap(0, Relaxed),
+            range_asks: RANGE_ASKS.swap(0, Relaxed),
+            materialised: MATERIALISED.swap(0, Relaxed),
+            materialised_bytes: MATERIALISED_BYTES.swap(0, Relaxed),
+            reused: REUSED.swap(0, Relaxed),
+            invalidated: INVALIDATED.swap(0, Relaxed),
+            invalidated_bytes: INVALIDATED_BYTES.swap(0, Relaxed),
+            released_bytes: RELEASED_BYTES.swap(0, Relaxed),
+            alloc_failed: ALLOC_FAILED.swap(0, Relaxed),
+            logical_bytes: LOGICAL.load(Relaxed),
+            range_logical_bytes: LOGICAL_RANGES.load(Relaxed),
+            live_copies: super::LIVE[0].load(Relaxed),
+            live_allocated: super::ALLOCATED.load(Relaxed),
+        }
+    }
+}
+
+/// Once a second with the frame line: what shadow memory did since the last
+/// line, if anything.
+pub(crate) fn memory_line() {
+    let stats = stats::take();
+    if stats.any() {
+        tracing::info!("{}", stats.line());
+    }
+}
+
+/// A shared host buffer of `size` bytes, counting an allocation failure.
+fn shared(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let made = host.shared_buffer(size);
+    if made.is_none() {
+        stats::alloc_failed();
+    }
+    made
+}
+
+/// `VICTORY_SHADOW_WHOLE=1`: large title buffers get whole host copies again
+/// (the architecture before Part 4, kept for comparison and as a fallback;
+/// off by default).
+fn whole_buffers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_WHOLE").is_some_and(|v| v == "1"))
+}
 
 /// Title memory the title asked for write-combined (the console's 0x400
 /// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
@@ -128,6 +332,9 @@ pub(crate) struct Shadow {
     /// Where the title buffer starts and how long it is.
     start: u64,
     len: u64,
+    /// Bytes of host buffer allocated for this copy or window (the buffer's
+    /// width, not the logical length it serves).
+    capacity: u64,
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
@@ -466,7 +673,7 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     if !cards() || !host.card_ready() {
         return None;
     }
-    let (buffer, _) = host.shared_buffer(size)?;
+    let (buffer, _) = shared(host, size)?;
     CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
     Some(buffer)
 }
@@ -600,7 +807,7 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
-    let (buffer, _) = host.shared_buffer(size)?;
+    let (buffer, _) = shared(host, size)?;
     WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
     Some(buffer)
 }
@@ -2611,6 +2818,9 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Allocated host capacity of the copies and windows alive (bytes).
+static ALLOCATED: AtomicU64 = AtomicU64::new(0);
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
@@ -2620,6 +2830,8 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        ALLOCATED.fetch_sub(self.capacity, Ordering::Relaxed);
+        stats::released(self.capacity);
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
@@ -2970,6 +3182,7 @@ pub(crate) fn let_go_idle() {
     for shadow in gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+        stats::invalidated(shadow.len);
         // Nothing runs now and nothing names it: freed at once unless a
         // submission is running after all.
         crate::host::retire(shadow);
@@ -3068,7 +3281,7 @@ impl Shadow {
     /// copies does nothing ([`Shadow::update`], [`Shadow::gpu_writes`]).
     fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
         crate::host::name(&placed.buffer, || format!("title memory {start:#x}+{len:#x} in place"));
-        let mut shadow = Shadow::new(placed.buffer, start as *mut u8, placed.gpu, start, len);
+        let mut shadow = Shadow::new(placed.buffer, start as *mut u8, placed.gpu, start, len, 0);
         // Not a copy: not counted with them, and nothing asks what the
         // title wrote there.
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
@@ -3092,10 +3305,11 @@ impl Shadow {
         *self.width.get_or_init(|| unsafe { self.buffer.GetDesc() }.Width)
     }
 
-    fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
+    fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64, capacity: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
+        ALLOCATED.fetch_add(capacity, Ordering::Relaxed);
         Shadow {
             landings: Mutex::default(),
             landing: Default::default(),
@@ -3105,6 +3319,7 @@ impl Shadow {
             gpu,
             start,
             len,
+            capacity,
             copied: Mutex::new(vec![0; pages as usize]),
             ranged: Mutex::default(),
             watched: AtomicU8::new(0),
@@ -4584,7 +4799,7 @@ impl Shadow {
     pub(crate) fn unbacked(start: u64, data: *mut u8, len: u64, card: bool) -> Arc<Shadow> {
         // SAFETY: an interface pointer nothing calls.
         let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
-        let mut shadow = Shadow::new(none(), data, 0, start, len);
+        let mut shadow = Shadow::new(none(), data, 0, start, len, 0);
         if card {
             shadow.card = Some(Card {
                 staging: none(),
@@ -4741,7 +4956,7 @@ mod land_tests {
         let (buffer, data) = crate::host::host()?.shared_buffer(len as u64)?;
         // SAFETY: the mapping, `len` bytes.
         unsafe { std::ptr::write_bytes(data, 0, len) };
-        let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
+        let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64, len as u64);
         shadow.card = Some(Card {
             staging: buffer,
             before: Mutex::default(),
@@ -4996,7 +5211,7 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
+    let old = buffers().insert(
         (start, resource),
         Entry {
             end: start + len,
@@ -5004,11 +5219,39 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
             windows: false,
         },
     );
+    if let Some(old) = old {
+        stats::unregistered(old.end.saturating_sub(start), old.windows);
+        drop(old);
+    }
+    stats::registered(len);
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
+/// Windows of a buffer served by ranges are taken out of the window table
+/// with it, so no stale window is handed out for memory the title may give
+/// to another buffer, and go when no list and no slot holds them.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let old = buffers().remove(&(start, resource));
+    let Some(entry) = old else { return };
+    let len = entry.end.saturating_sub(start);
+    let end = entry.end;
+    stats::unregistered(len, entry.windows);
+    drop(entry);
+    let gone = forget_windows(start, end);
+    if !gone.is_empty() {
+        let bytes: u64 = gone.iter().map(|s| s.len).sum();
+        tracing::debug!(
+            start = format_args!("{start:#x}"),
+            len,
+            windows = gone.len(),
+            bytes,
+            "windows of a title buffer let go with it"
+        );
+        for shadow in gone {
+            stats::invalidated(shadow.len);
+            crate::host::retire(shadow);
+        }
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -5050,6 +5293,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     }
     let n = gone.len() as u64;
     for shadow in gone {
+        stats::invalidated(shadow.len);
         crate::host::retire(shadow);
     }
     n
@@ -5116,17 +5360,18 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     loose.get(&named).cloned()
 }
 
-/// The smallest title buffer that is large: copied to the host with a line
-/// of its own, and not copied whole while the card is over its target or
-/// RAM is short ([`crate::cardmem::deny_whole_buffers`]), the ranges asked
-/// of it served as windows or in place instead.
+/// The smallest title buffer that is served by ranges instead of a whole
+/// host copy: 16 MiB, four 4 MiB windows. Below it a buffer's whole copy is
+/// at most four windows and one offset space for views and root views, so
+/// the whole copy is the cheaper side of the trade (see
+/// docs/architecture.md#shadow-memory and `measure_shadow_memory`).
 const LARGE: u64 = 16 << 20;
 
-/// Whether a title buffer of `len` bytes is copied whole now: not while it
-/// is large ([`LARGE`]) and the card is over its target or RAM is short
-/// (`denied`).
+/// Whether a title buffer of `len` bytes gets a whole host copy: small
+/// buffers, large ones while the card is over its target or RAM is short
+/// (`denied`), and large ones with `VICTORY_SHADOW_WHOLE=1`.
 fn copies_whole(len: u64, denied: bool) -> bool {
-    len < LARGE || !denied
+    len < LARGE || (whole_buffers() && !denied)
 }
 
 /// What a title buffer is served as ([`decide`]).
@@ -5138,16 +5383,28 @@ enum Served {
     Windows,
 }
 
+/// The windows of the title memory `[start, end)` that are not in place,
+/// taken out of the window table. Holders (lists, slots) keep their bytes.
+fn forget_windows(start: u64, end: u64) -> Vec<Arc<Shadow>> {
+    let mut loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let keys: Vec<(u64, u64)> = loose
+        .iter()
+        .filter(|(key, shadow)| shadow.place.is_none() && key.0 < end && key.0 + key.1 > start)
+        .map(|(key, _)| *key)
+        .collect();
+    keys.into_iter().filter_map(|key| loose.remove(&key)).collect()
+}
+
 /// Decides the copy of the title buffer whose entry is `entry` at `key`
 /// (it has none yet): its whole copy, title memory in place, or — large,
-/// with the card over its target or RAM short — served as windows
-/// ([`Served::Windows`]). `None` when no copy could be made.
-fn decide(key: (u64, usize), entry: &mut Entry) -> Option<Served> {
+/// with the card over its target or RAM short, or by default (Part 4) —
+/// served as windows ([`Served::Windows`]). `whole` forces a whole copy:
+/// for a root view (an ask without a length), which reads to the buffer's
+/// end, one tail window per address would cost more than the copy. `None`
+/// when no copy could be made.
+fn decide(key: (u64, usize), entry: &mut Entry, whole: bool) -> Option<Served> {
     if let Some(shadow) = &entry.shadow {
         return Some(Served::Whole(shadow.clone()));
-    }
-    if entry.windows {
-        return Some(Served::Windows);
     }
     let len = entry.end - key.0;
     // Rounded up so that views ending in the buffer's last 256 bytes fit.
@@ -5158,47 +5415,87 @@ fn decide(key: (u64, usize), entry: &mut Entry) -> Option<Served> {
     // copied whole: in place if the title asked for it and the memory can
     // be opened (`crate::inplace::place_for`), else the ranges asked of it
     // are served as windows ([`loose`]), as memory outside title buffers
-    // is.
+    // is. A range-served buffer is served so for its life, except that a
+    // root view promotes it to one whole copy — only while memory allows a
+    // whole copy; under pressure it keeps the tail window it had.
     let memory = host.video_memory();
-    if !copies_whole(len, crate::cardmem::deny_whole_buffers(memory)) {
+    let denied = crate::cardmem::deny_whole_buffers(memory);
+    if entry.windows && (!whole || denied) {
+        return Some(Served::Windows);
+    }
+    if !whole && !copies_whole(len, denied) {
         if let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
             entry.shadow = Some(shadow.clone());
             return Some(Served::Whole(shadow));
         }
         entry.windows = true;
-        let n = CARD_REFUSED[0].fetch_add(1, Ordering::Relaxed) + 1;
-        let bytes = CARD_REFUSED[1].fetch_add(len, Ordering::Relaxed) + len;
-        if n <= 64 || n.is_multiple_of(32) {
-            let (used, target) = crate::cardmem::figures_from(memory).map_or((0, 0), |f| (f.used >> 20, f.target() >> 20));
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "no whole copy for a large title buffer of {} KiB: the card is over its target ({} MB in use of a target of {} MB) \
-                 or RAM is short ({} MB over); its asked ranges are served as windows or in place; {} buffers turned down so far ({} MB), frame {}",
-                len >> 10,
-                used,
-                target,
-                crate::cardmem::ram_short_mib(),
-                n,
-                bytes >> 20,
-                crate::frame::current()
-            );
+        stats::range_buffer(len);
+        if denied {
+            let n = CARD_REFUSED[0].fetch_add(1, Ordering::Relaxed) + 1;
+            let bytes = CARD_REFUSED[1].fetch_add(len, Ordering::Relaxed) + len;
+            if n <= 64 || n.is_multiple_of(32) {
+                let (used, target) = crate::cardmem::figures_from(memory).map_or((0, 0), |f| (f.used >> 20, f.target() >> 20));
+                tracing::info!(
+                    start = format_args!("{:#x}", key.0),
+                    len,
+                    "no whole copy for a large title buffer of {} KiB: the card is over its target ({} MB in use of a target of {} MB) \
+                     or RAM is short ({} MB over); its asked ranges are served as windows or in place; {} buffers turned down so far ({} MB), frame {}",
+                    len >> 10,
+                    used,
+                    target,
+                    crate::cardmem::ram_short_mib(),
+                    n,
+                    bytes >> 20,
+                    crate::frame::current()
+                );
+            }
+        } else {
+            static SAY: AtomicU64 = AtomicU64::new(0);
+            let n = SAY.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 64 || n.is_multiple_of(32) {
+                tracing::info!(
+                    start = format_args!("{:#x}", key.0),
+                    len,
+                    "a large title buffer of {} KiB is served by ranges (no whole host copy): its asked ranges are windows of {} KiB cells or in place; {} so far, frame {}",
+                    len >> 10,
+                    window() >> 10,
+                    n,
+                    crate::frame::current()
+                );
+            }
         }
         return Some(Served::Windows);
     }
+    // A range-served buffer a root view promoted: the windows made so far
+    // are redundant beside the whole copy. They leave the table once the
+    // copy is made (holders keep theirs meanwhile); a failed allocation
+    // leaves the buffer as it was.
+    let promote = |entry: &mut Entry| {
+        if entry.windows {
+            entry.windows = false;
+            stats::unrange_buffer(len);
+            for gone in forget_windows(key.0, entry.end) {
+                stats::invalidated(gone.len);
+                crate::host::retire(gone);
+            }
+        }
+    };
     let big = cards() && (size >= card_limits().0 || card_all());
     // In place, if asked for and the memory can be opened
     // (`crate::inplace::place_for`): the buffer is the title's own
     // memory. Not the big ones `cards` puts in the card's memory: those
     // are read too often to stay in the PC's.
     if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+        promote(entry);
         let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
         entry.shadow = Some(shadow.clone());
         return Some(Served::Whole(shadow));
     }
-    let (buffer, data) = host.shared_buffer(size)?;
+    let (buffer, data) = shared(host, size)?;
     crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+    stats::whole_made(size);
+    promote(entry);
     // A big one, with `cards`: shaders get a buffer in the card's own
     // memory, and the one just made is the CPU's side.
     let (buffer, card) = match card_for(size) {
@@ -5236,7 +5533,7 @@ fn decide(key: (u64, usize), entry: &mut Entry) -> Option<Served> {
             "buffer copied to the host"
         );
     }
-    let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+    let mut shadow = Shadow::new(buffer, data, gpu, key.0, len, size);
     shadow.card = card;
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {
@@ -5268,11 +5565,15 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             // length (a root view) reads from its address to its buffer's
             // end: its window reaches there, not only to the end of its
             // 4 MiB cell.
-            Some((_, Entry { shadow: None, windows: true, end: buffer_end })) => {
-                let buffer_end = *buffer_end;
-                let end = if len <= 1 { buffer_end } else { end };
-                drop(map);
-                return loose(address, end, len <= 1, any);
+            Some((_, Entry { shadow: None, windows: true, .. })) => {
+                if len > 1 {
+                    drop(map);
+                    stats::range_ask();
+                    return loose(address, end, false, any);
+                }
+                // A root view (no length) reads to the buffer's end: the
+                // write path below promotes the buffer to a whole copy
+                // instead of making a tail window for this address.
             }
             Some(_) => {}
             None => {
@@ -5293,11 +5594,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         return loose(address, end, len <= 1, any);
     };
     let entry = map.get_mut(&key)?;
-    match decide(key, entry)? {
+    match decide(key, entry, len <= 1)? {
         Served::Whole(shadow) => Some(shadow),
         Served::Windows => {
             let end = if len <= 1 { entry.end } else { end };
             drop(map);
+            stats::range_ask();
             loose(address, end, len <= 1, any)
         }
     }
@@ -5340,6 +5642,7 @@ pub(crate) fn find_view(address: u64, len: u64, start: u64, bytes: u64) -> Optio
             }
             Some((_, Entry { shadow: None, windows: true, .. })) => {
                 drop(map);
+                stats::range_ask();
                 return window_of_view(address, buffer_end, start, end);
             }
             Some(_) => {}
@@ -5361,18 +5664,19 @@ pub(crate) fn find_view(address: u64, len: u64, start: u64, bytes: u64) -> Optio
         return loose(start, end, false, false);
     };
     let entry = map.get_mut(&key)?;
-    match decide(key, entry)? {
+    match decide(key, entry, false)? {
         Served::Whole(shadow) => Some(shadow),
         Served::Windows => {
             drop(map);
+            stats::range_ask();
             window_of_view(address, buffer_end, start, end)
         }
     }
 }
 
 /// (Tests) Marks the title buffer at `start` (`resource`) as served as
-/// windows, as [`decide`] does for a large one over the card's target or
-/// with RAM short.
+/// windows, as [`decide`] does by default for a large one (or over the
+/// card's target / with RAM short).
 #[cfg(test)]
 pub(crate) fn mark_windows(resource: usize, start: u64) -> bool {
     let mut map = buffers();
@@ -5556,7 +5860,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         mb.unwrap_or(4096) << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
-    let (staging, data) = host.shared_buffer(len)?;
+    let (staging, data) = shared(host, len)?;
     let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
         host.uav_buffer(len)
     } else {
@@ -5564,7 +5868,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     };
     let buffer = match on_card {
         Some(buffer) => buffer,
-        None => host.shared_buffer(len)?.0,
+        None => shared(host, len)?.0,
     };
     crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
@@ -5572,7 +5876,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len, len);
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
@@ -5592,10 +5896,21 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+    // A window rounds its end up to its grid: an empty range, or one whose
+    // rounded end would pass the top of the address space, makes none.
+    if address >= end || end.checked_add(WINDOW - 1).is_none() {
+        return None;
+    }
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
+        debug_assert!(
+            shadow.start <= address && shadow.start + shadow.len >= end,
+            "window {:#x}+{:#x} does not hold ask {address:#x}..{end:#x}",
+            shadow.start,
+            shadow.len
+        );
         // (Read first: the lines are shared by all recording threads.)
         let now = crate::host::moment();
         if shadow.used.load(Ordering::Relaxed) != now {
@@ -5615,6 +5930,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         if let Some(shadow) = map.get(&named) {
+            stats::reused();
             note(shadow);
             return Some(shadow.clone());
         }
@@ -5633,6 +5949,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         named
     };
     if let Some(shadow) = map.get(&(start, len)) {
+        stats::reused();
         note(shadow);
         return Some(shadow.clone());
     }
@@ -5649,15 +5966,17 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len, len);
         shadow.window = true;
         shadow.mapped = true;
         let shadow = Arc::new(shadow);
+        stats::materialised(len);
         note(&shadow);
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
+    let host = host()?;
+    let (buffer, data) = shared(host, len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
@@ -5683,10 +6002,11 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         len,
         "loose memory copied to the host"
     );
-    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len, len);
     shadow.window = true;
     shadow.card = card;
     let shadow = Arc::new(shadow);
+    stats::materialised(len);
     if shadow.card.is_some() {
         CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
     }
@@ -5746,11 +6066,12 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
         });
     }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    let host = host()?;
+    let (buffer, data) = shared(host, len.next_multiple_of(256))?;
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len, len.next_multiple_of(256)));
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
@@ -5920,20 +6241,23 @@ mod window_tests {
 mod whole_copy_tests {
     use super::*;
 
-    /// Large buffers stop copying whole over the card's target or with RAM
-    /// short; smaller ones keep their whole copies.
+    /// Small buffers keep whole copies; large ones are served by ranges
+    /// unless `VICTORY_SHADOW_WHOLE=1` restores whole copies (or memory is
+    /// short, where large ones were served by ranges already).
     #[test]
-    fn large_buffers_stop_copying_whole_over_target_or_with_short_ram() {
+    fn whole_copies_are_for_small_buffers_only() {
+        assert!(copies_whole(LARGE - 1, false));
         assert!(copies_whole(LARGE - 1, true));
         assert!(!copies_whole(LARGE, true));
-        assert!(copies_whole(LARGE, false));
-        assert!(copies_whole(LARGE + 1, false));
+        assert!(!copies_whole(LARGE + 1, true));
+        assert_eq!(copies_whole(LARGE, false), whole_buffers(), "VICTORY_SHADOW_WHOLE=1 restores whole copies");
+        assert_eq!(copies_whole(512 << 20, false), whole_buffers());
     }
 
     /// A large title buffer served as windows has no whole copy: the range
     /// asked is a window of it on the grid, the same ask finds the same
-    /// window, and a view of it (`find_view`) gets a window of the range the
-    /// view reads.
+    /// window. An ask without a length (a root view) promotes the buffer to
+    /// one whole copy, after which a view of it (`find_view`) gets that copy.
     #[test]
     fn a_buffer_served_as_windows_copies_only_the_ranges_asked() {
         if host().is_none() {
@@ -5955,25 +6279,27 @@ mod whole_copy_tests {
         assert!(peek(ask, 0x1000).is_some_and(|w| w.window), "the window made, not a whole copy");
         assert!(peek(start + (40u64 << 20), 0x1000).is_none(), "no window made there");
         // An ask without a length (a root view) reads from its address to
-        // the buffer's end: its window reaches there, not only to the end of
-        // its 4 MiB cell.
+        // the buffer's end: the buffer is promoted to one whole copy, and
+        // its window leaves the table (holders keep theirs).
         let root_at = start + (40u64 << 20);
-        let root = find(root_at, 1).expect("a window");
-        assert!(root.window);
-        assert!(root.left(root_at) >= start + len - root_at, "reaches the buffer's end");
-        let (s, n) = root.span();
-        assert!(s <= root_at && s + n >= start + len);
-        // A view reads its own range: a window of that range, not of the
-        // whole buffer.
+        let root = find(root_at, 1).expect("a whole copy");
+        assert!(!root.window && !root.in_place(), "promoted to a whole copy");
+        assert_eq!(root.span(), (start, len));
+        assert!(
+            peek(ask, 0x1000).is_some_and(|w| Arc::ptr_eq(&w, &root)),
+            "the whole copy answers sized asks too"
+        );
+        // A view reads the buffer's whole copy, as `find` did.
         let view_at = start + (30u64 << 20);
-        let view = find_view(start, len, view_at, 0x2000).expect("a window for the view");
-        assert!(view.window);
-        assert_eq!(view.span(), (view_at & !(WINDOW - 1), WINDOW));
-        // A view starting past the buffer gets none; one ending a little
-        // past it gets a window of what lies in the buffer.
-        assert!(find_view(start, len, start + len + 0x1000, 0x100).is_none());
-        let end = find_view(start, len, start + len - 0x10, 0x100).expect("a window");
-        assert!(end.window);
+        let view = find_view(start, len, view_at, 0x2000).expect("the buffer's copy");
+        assert!(!view.window && Arc::ptr_eq(&view, &root));
+        // A view of the buffer with only part of it in the buffer, or none,
+        // gets the buffer's whole copy as `find` did (left to
+        // `buffer_view_ok`).
+        let past = find_view(start, len, start + len + 0x1000, 0x100).expect("the buffer's copy");
+        assert!(Arc::ptr_eq(&past, &root));
+        let end = find_view(start, len, start + len - 0x10, 0x100).expect("the buffer's copy");
+        assert!(Arc::ptr_eq(&end, &root));
         unregister(RESOURCE, start);
     }
 
@@ -6004,6 +6330,390 @@ mod whole_copy_tests {
         assert!(window.window);
         let (s, n) = window.span();
         assert!(s <= outside + 0x28 && s + n >= outside + 0x28 + 0x40);
+    }
+}
+
+#[cfg(test)]
+mod shadow_memory_tests {
+    use super::*;
+
+    /// Windows lie on their grid, hold the ask, and an empty range or one
+    /// whose rounded end would pass the top of the address space makes no
+    /// window.
+    #[test]
+    fn windows_are_aligned_and_hold_the_ask_and_bad_ranges_are_refused() {
+        assert_eq!(window_of(0x1234_5678, 0x1234_6000, WINDOW), (0x1200_0000, WINDOW));
+        for grid in [64u64 << 10, 256 << 10, 1 << 20, 2 << 20, 4 << 20] {
+            for off in [0u64, 1, 4095, grid - 1, grid, 3 * grid + 7] {
+                let address = 0x7f00_0000_0000u64 + off;
+                let end = address + 123;
+                let (start, len) = window_of(address, end, grid);
+                assert!(start <= address && start + len >= end, "{start:#x} {len:#x} for {address:#x}..{end:#x}");
+                assert_eq!(start % grid, 0);
+                assert_eq!(len % grid, 0);
+                assert!(len >= grid);
+            }
+        }
+        let base = 0x7f00_0000_0000u64;
+        let (start, len) = tail_of(base + (3 << 20) + 0x123, base + (3 << 20) + 0x223);
+        assert_eq!(start, base + (3 << 20));
+        assert_eq!(start + len, base + WINDOW);
+        assert!(loose(100, 100, false, false).is_none(), "an empty range");
+        assert!(loose(100, 50, false, false).is_none(), "an inverted range");
+        assert!(loose(u64::MAX - 16, u64::MAX - 8, false, false).is_none(), "a rounded end past the address space");
+        if host().is_some() {
+            assert!(find(u64::MAX - 4, 16).is_none());
+            assert!(find_view(u64::MAX - 8, 64, u64::MAX - 8, 16).is_none());
+        }
+    }
+
+    /// The stats line names logical sizes and allocated host capacity apart
+    /// and never claims a resident measurement.
+    #[test]
+    fn shadow_stats_name_logical_and_allocated_memory_apart() {
+        let s = stats::Stats {
+            range_buffers: 3,
+            whole_made: 2,
+            whole_bytes: 128 << 10,
+            range_asks: 9,
+            materialised: 4,
+            materialised_bytes: 16 << 20,
+            reused: 5,
+            invalidated: 1,
+            invalidated_bytes: 4 << 20,
+            released_bytes: 1 << 20,
+            alloc_failed: 1,
+            logical_bytes: 4608 << 20,
+            range_logical_bytes: 4096 << 20,
+            live_copies: 5,
+            live_allocated: 17 << 20,
+        };
+        assert!(s.any());
+        let line = s.line();
+        for part in [
+            "3 title buffers newly served by ranges",
+            "now 4194304 KiB logical served by ranges of 4718592 KiB registered",
+            "2 whole copies made (128 KiB allocated)",
+            "9 range asks of range-served buffers, 4 windows materialised (16384 KiB allocated), 5 window hits reused, 1 invalidated (4096 KiB)",
+            "1024 KiB released",
+            "1 allocation failures",
+            "live shadow buffers 5 (17408 KiB allocated, not resident)",
+        ] {
+            assert!(line.contains(part), "missing {part:?} in {line:?}");
+        }
+        assert!(!stats::Stats::default().any());
+    }
+
+    #[test]
+    fn small_buffers_keep_whole_copies_and_large_buffers_are_served_by_ranges() {
+        if host().is_none() {
+            return; // no host GPU here
+        }
+        let small = vec![0u8; 64 << 10];
+        let small_start = small.as_ptr() as u64;
+        const SMALL: usize = 0x4c8f_2101;
+        register(SMALL, small_start, 64 << 10);
+        let whole = find(small_start + 0x100, 0x40).expect("a copy");
+        assert!(!whole.window, "a small buffer keeps its whole copy");
+        assert_eq!(whole.span(), (small_start, 64 << 10));
+        assert!(Arc::ptr_eq(&whole, &find(small_start, 1).expect("the same copy")));
+        assert_eq!(whole.offset_in(small_start), Some(0));
+        assert_eq!(whole.offset_in(small_start + (64 << 10) - 1), Some((64 << 10) - 1));
+        assert_eq!(whole.offset_in(small_start.wrapping_sub(1)), None);
+        assert_eq!(whole.offset_in(small_start + (64 << 10)), None);
+        assert_eq!(whole.left(small_start + (64 << 10) + 5), 0);
+        unregister(SMALL, small_start);
+        drop(whole);
+        if whole_buffers() {
+            return; // VICTORY_SHADOW_WHOLE=1: large buffers copy whole
+        }
+        let start = 0x7f00_2000_0000u64;
+        let len = 64u64 << 20;
+        const BIG: usize = 0x4c8f_2102;
+        register(BIG, start, len);
+        let ask = start + (33u64 << 20) + 0x120;
+        let range = find(ask, 0x1000).expect("a window");
+        assert!(range.window && !range.in_place(), "a window, not a whole copy");
+        assert_eq!(range.span(), (ask & !(WINDOW - 1), WINDOW), "the ask's cell");
+        assert!(Arc::ptr_eq(&range, &find(ask, 0x1000).expect("the same window")), "the window is reused");
+        assert!(peek(ask, 0x1000).is_some_and(|w| w.window && Arc::ptr_eq(&w, &range)));
+        assert!(peek(start + (3u64 << 20), 0x1000).is_none(), "no window where nothing was asked");
+        let view_at = start + (48u64 << 20);
+        let view = find_view(start, len, view_at, 0x2000).expect("a window for the view");
+        assert!(view.window && view.len < len, "a window of the view's range");
+        assert_eq!(view.span(), (view_at, WINDOW));
+        unregister(BIG, start);
+        assert!(peek(ask, 0x1000).is_none(), "the window goes from the table with its buffer");
+        assert!(peek(view_at, 0x2000).is_none());
+        drop((range, view));
+    }
+
+    /// A root view (an ask without a length) reads to the buffer's end: a
+    /// range-served buffer asked that way becomes one whole copy, and its
+    /// windows leave the table (the Wine title run showed one tail window
+    /// per root address cost 6x the buffer).
+    #[test]
+    fn a_root_view_promotes_a_range_served_buffer_to_a_whole_copy() {
+        if host().is_none() || whole_buffers() {
+            return;
+        }
+        let start = 0x7f00_6000_0000u64;
+        let len = 64u64 << 20;
+        const RES: usize = 0x4c8f_2106;
+        register(RES, start, len);
+        let window = find(start + (8u64 << 20), 0x1000).expect("a window");
+        assert!(window.window);
+        assert!(peek(start + (8u64 << 20), 0x1000).is_some_and(|w| Arc::ptr_eq(&w, &window)));
+        let whole = find(start + (12u64 << 20), 1).expect("a whole copy");
+        assert!(!whole.window && !whole.in_place(), "promoted to a whole copy");
+        assert_eq!(whole.span(), (start, len));
+        assert!(
+            peek(start + (8u64 << 20), 0x1000).is_some_and(|w| Arc::ptr_eq(&w, &whole)),
+            "the window leaves the table; the whole copy answers"
+        );
+        assert!(Arc::ptr_eq(
+            &whole,
+            &find(start + (40u64 << 20), 0x1000).expect("the whole copy answers sized asks too")
+        ));
+        drop(window);
+        unregister(RES, start);
+        assert!(peek(start + (12u64 << 20), 1).is_none());
+    }
+
+    /// A window of a range-served buffer is refreshed from the title's own
+    /// memory: the bytes a shader reads there are the title's bytes.
+    #[test]
+    fn window_bytes_are_refreshed_from_title_memory() {
+        if host().is_none() || whole_buffers() {
+            return;
+        }
+        let len = 20usize << 20;
+        let memory: Vec<u8> = (0..len).map(|i| i.wrapping_mul(7).wrapping_add(3) as u8).collect();
+        let start = memory.as_ptr() as u64;
+        const RES: usize = 0x4c8f_2107;
+        register(RES, start, len as u64);
+        let ask = start + (8u64 << 20) + 0x40;
+        let window = find(ask, 0x1000).expect("a window");
+        assert!(window.window && !window.in_place());
+        let n = window.update(ask as usize, 0x1000);
+        assert!(n > 0, "the first refresh copies the window's pages");
+        let off = (ask - window.start) as usize;
+        // SAFETY: inside the window's mapped host buffer, 256 bytes asked for.
+        let got = unsafe { std::slice::from_raw_parts(window.data.add(off), 0x100) };
+        let want = &memory[(ask - start) as usize..][..0x100];
+        assert_eq!(got, want, "the window holds the title memory's bytes");
+        unregister(RES, start);
+    }
+
+    #[test]
+    fn unregister_releases_only_the_windows_of_that_buffer() {
+        if host().is_none() || whole_buffers() {
+            return;
+        }
+        let a = 0x7f00_3000_0000u64;
+        let b = 0x7f00_3400_0000u64;
+        let len = 32u64 << 20;
+        register(0x4c8f_2103, a, len);
+        register(0x4c8f_2104, b, len);
+        let wa = find(a + (8u64 << 20), 0x1000).expect("a window");
+        let wb = find(b + (12u64 << 20), 0x1000).expect("a window");
+        assert!(wa.window && wb.window);
+        unregister(0x4c8f_2103, a);
+        assert!(peek(a + (8u64 << 20), 0x1000).is_none(), "the unregistered buffer's window goes");
+        assert!(peek(b + (12u64 << 20), 0x1000).is_some_and(|w| Arc::ptr_eq(&w, &wb)), "the other buffer's window stays");
+        drop((wa, wb));
+        unregister(0x4c8f_2104, b);
+        assert!(peek(b + (12u64 << 20), 0x1000).is_none());
+    }
+
+    #[test]
+    fn concurrent_asks_in_one_cell_share_one_window() {
+        if host().is_none() || whole_buffers() {
+            return;
+        }
+        let start = 0x7f00_4000_0000u64;
+        register(0x4c8f_2105, start, 64 << 20);
+        let ask = start + (12u64 << 20) + 0x40;
+        let windows: Vec<Arc<Shadow>> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4).map(|_| scope.spawn(move || find(ask, 0x1000).expect("a window"))).collect();
+            threads.into_iter().map(|t| t.join().expect("no panic")).collect()
+        });
+        assert!(windows.iter().all(|w| w.window));
+        assert!(windows.iter().all(|w| Arc::ptr_eq(&windows[0], w)), "one window for the cell");
+        unregister(0x4c8f_2105, start);
+        drop(windows);
+    }
+
+    /// Ten representative GTA VI buffer sizes, 992 MiB logical in all: one
+    /// 64 KiB range asked in each materialises 40 MiB of windows, not a copy
+    /// of the buffers, and nothing stays in the table after unregister.
+    #[test]
+    fn range_shadows_keep_host_memory_far_below_logical_size() {
+        if host().is_none() || whole_buffers() {
+            return;
+        }
+        let sizes: [u64; 10] = [
+            256 << 20,
+            256 << 20,
+            128 << 20,
+            128 << 20,
+            64 << 20,
+            64 << 20,
+            32 << 20,
+            32 << 20,
+            16 << 20,
+            16 << 20,
+        ];
+        let logical: u64 = sizes.iter().sum();
+        let mut start = 0x7f00_5000_0000u64;
+        let mut keys = Vec::new();
+        let mut windows = Vec::new();
+        for (i, &len) in sizes.iter().enumerate() {
+            let key = 0x4c8f_2200 + i;
+            register(key, start, len);
+            keys.push((key, start, len));
+            windows.push(find(start + len / 2 + 0x400, 0x1000).expect("a window"));
+            start += len + WINDOW;
+        }
+        let allocated: u64 = windows.iter().map(|w| w.len).sum();
+        assert!(windows.iter().all(|w| w.window && w.len == WINDOW));
+        assert_eq!(allocated, 10 * WINDOW);
+        assert!(allocated * 20 <= logical, "{allocated} bytes of windows for {logical} bytes logical");
+        for ((_, s, len), w) in keys.iter().zip(&windows) {
+            let again = find(s + len / 2 + 0x400, 0x1000).expect("the same window");
+            assert!(Arc::ptr_eq(w, &again));
+        }
+        for &(key, s, _) in &keys {
+            unregister(key, s);
+        }
+        for ((_, s, len), _) in keys.iter().zip(&windows) {
+            assert!(peek(s + len / 2 + 0x400, 0x1000).is_none(), "no window stays in the table after unregister");
+        }
+        drop(windows);
+    }
+
+    /// Run with `--ignored --nocapture`: host shared-buffer allocation cost
+    /// by size (the threshold [`LARGE`] rests on) and the representative
+    /// 4.25 GiB set of title buffers (the 4.5 GB whole-copy baseline) served
+    /// by ranges: windows materialised, first-ask and reused-ask time,
+    /// whole copies made, and what unregister leaves behind.
+    #[test]
+    #[ignore = "a measurement on the device: run it by name with --ignored --nocapture"]
+    fn measure_shadow_memory() {
+        use std::time::Instant;
+        let Some(host) = host() else {
+            println!("no host device");
+            return;
+        };
+        if whole_buffers() {
+            println!("VICTORY_SHADOW_WHOLE=1: large buffers copy whole, nothing to measure");
+            return;
+        }
+        let _ = stats::take();
+        // One warm-up allocation: the first call includes driver start-up.
+        drop(host.shared_buffer(4096));
+        println!("host shared_buffer allocation + map, microseconds (mean of 5):");
+        for kib in [64u64, 1024, 4096, 16384, 65536] {
+            let bytes = kib << 10;
+            let mut total = 0f64;
+            for _ in 0..5 {
+                let t = Instant::now();
+                let made = host.shared_buffer(bytes);
+                total += t.elapsed().as_secs_f64() * 1e6;
+                drop(made);
+            }
+            println!("  {kib} KiB: {:.0}", total / 5.0);
+        }
+        let sizes: [u64; 20] = [
+            512 << 20,
+            512 << 20,
+            512 << 20,
+            512 << 20,
+            256 << 20,
+            256 << 20,
+            256 << 20,
+            256 << 20,
+            128 << 20,
+            128 << 20,
+            128 << 20,
+            128 << 20,
+            128 << 20,
+            128 << 20,
+            128 << 20,
+            128 << 20,
+            64 << 20,
+            64 << 20,
+            64 << 20,
+            64 << 20,
+        ];
+        let logical: u64 = sizes.iter().sum();
+        let mut start = 0x7f10_0000_0000u64;
+        let mut keys = Vec::new();
+        for (i, &len) in sizes.iter().enumerate() {
+            let key = 0x5100_0000 + i;
+            register(key, start, len);
+            keys.push((key, start, len));
+            start += len.next_multiple_of(WINDOW) + WINDOW;
+        }
+        let t = Instant::now();
+        let mut held = Vec::new();
+        for (i, &(_, s, len)) in keys.iter().enumerate() {
+            held.push(find(s + len / 2 + 0x400, 0x1000).expect("a window"));
+            if i < 4 {
+                held.push(find(s + 0x400, 0x1000).expect("a second window"));
+            }
+        }
+        let first = t.elapsed();
+        let asked: u64 = held.iter().map(|s| s.len).sum::<u64>();
+        let s1 = stats::take();
+        let hits = 2000u32;
+        let t = Instant::now();
+        for i in 0..hits {
+            let (_, s, len) = keys[i as usize % keys.len()];
+            let got = find(s + len / 2 + 0x400, 0x1000).expect("the same window");
+            std::hint::black_box(got);
+        }
+        let per_hit_us = t.elapsed().as_secs_f64() * 1e6 / f64::from(hits);
+        let s2 = stats::take();
+        println!(
+            "representative title buffers: {} KiB logical in {} buffers, one 64 KiB range each (a second in 4):",
+            logical >> 10,
+            sizes.len()
+        );
+        println!(
+            "  first asks: {} windows materialised, {} KiB allocated (not resident), {:.0} us in all",
+            held.len(),
+            asked >> 10,
+            first.as_secs_f64() * 1e6
+        );
+        println!("  whole-buffer copies made: {} ({} KiB allocated)", s1.whole_made, s1.whole_bytes >> 10);
+        println!("  range asks counted: {}, reused window asks: {}", s1.range_asks + s2.range_asks, s1.reused + s2.reused);
+        println!("  a reused window ask (find on a window already made): {per_hit_us:.3} us");
+        println!(
+            "  peak host shadow memory for the set: {} KiB allocated vs {} KiB logical ({:.1}% of logical)",
+            asked >> 10,
+            logical >> 10,
+            asked as f64 * 100.0 / logical as f64
+        );
+        for &(key, s, _) in &keys {
+            unregister(key, s);
+        }
+        let still = keys.iter().filter(|&&(_, s, len)| peek(s + len / 2 + 0x400, 0x1000).is_some()).count();
+        let inv = stats::take();
+        drop(held);
+        let queued = stats::take();
+        // What the lists and slots let go waits for the submissions in the
+        // air (host::retire, two frames): a finished submission drops it.
+        crate::host::retire_all();
+        let after = stats::take();
+        println!(
+            "  after unregister: {still} windows still in the table, {} invalidated ({} KiB); after unregister and drop: {} KiB queued, {} KiB released, {} KiB still allocated",
+            inv.invalidated,
+            inv.invalidated_bytes >> 10,
+            queued.released_bytes >> 10,
+            after.released_bytes >> 10,
+            after.live_allocated >> 10
+        );
     }
 }
 

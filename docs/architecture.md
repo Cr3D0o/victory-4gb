@@ -81,6 +81,114 @@ another slot, so the loader redirects those loads (`victory-loader::tls`).
 `victory census` shows this classification without running anything (it
 does not map title DLLs; `victory run` without `--execute` does).
 
+## Shadow memory
+
+Title buffers are title memory, which the host GPU cannot read. `victory_gpu::shadow`
+gives the GPU a shadow of each title buffer a draw uses: either a whole host
+copy or a range of one (a window), materialised on demand.
+
+Small buffers (below `LARGE`, 16 MiB) get one persistent host buffer of their
+size on first use, as before. Large buffers are not copied whole: `register`
+keeps only their metadata (start, length, whether ranges serve them) and
+`decide` marks a large buffer as range-served. The grid is 4 MiB (`WINDOW`;
+`VICTORY_WINDOW_KB` can cut sized asks to 64 KiB–4 MiB). Each ask (`find`,
+`find_view`, `find_any`) is answered by the window table (`LOOSE`, `loose`):
+one host buffer per cell of the title's address space, shared by every ask
+inside it and reused while a list or a slot holds it. `crate::inplace` still
+opens title memory in place where it can (no copy at all).
+`VICTORY_SHADOW_WHOLE=1` restores whole copies for large buffers (comparison
+and fallback only).
+
+The memory kinds stay apart:
+
+- original title memory: the ranges `register`/`unregister` names on the
+title's own address space; a reference alone copies nothing;
+- shadow metadata: `Entry` (start, end, `windows`) and window keys
+`(start, len)`; no bytes;
+- materialised host ranges: windows (`Shadow` with `window`) and per-view
+copies (`exact`); host bytes are allocated only when a range is asked for;
+- GPU-visible resources: the host buffers shaders read (`Shadow::buffer`,
+`Shadow::gpu` address) and, where the card options are on, their card sides;
+- cached data: the before-submission snapshots (`before`, `crate::land`; kept
+between submissions only with `VICTORY_KEEP_SNAPSHOTS=1`).
+
+Refresh and write-back stay per shadow: the 64 KiB pages the title wrote since
+the last copy come from title memory before a submission (`Shadow::update`),
+and ranges shaders write go back after it (`Shadow::gpu_writes`). A window
+holds one grid cell; the pages copied are those the range covers, and the
+rest is zeroed host memory until asked for (`window_use` with diagnostics).
+A view of a range-served buffer gets a window of the range the view reads
+(`find_view`). A root view (an ask without a length) reads from its address
+to its buffer's end. A range-served buffer asked that way is promoted to one
+whole copy: its windows leave the table (holders keep them until done) and
+`decide` marks it no longer served by ranges (`unrange_buffer`). This
+promotion is skipped while memory is short or the card is over its target
+(`deny_whole_buffers`): then the buffer keeps the tail window it had. The
+Wine title run showed why promotion exists: its 174 MiB buffer asked through
+root views made two tail windows of 180 MiB in the first frames and another
+per new address, six times the buffer. Bounding root views to 4 MiB windows
+is Part 5's work; the window table, `find`/`find_view` and `Shadow::gpu`
+are the points it plugs into.
+
+Lifetime: every window or copy is an `Arc<Shadow>`; lists, descriptor slots
+and the pass over the heap hold it while they name it. On `unregister` the
+buffer's windows are taken out of the window table at once (holders keep
+their bytes alive until the submission watermark passes, `host::retire`), so
+a later buffer at the same addresses makes fresh windows and cannot be served
+stale bytes. Idle windows are let go by `let_go_idle`; title memory given up
+or remapped lets in-place views go (`in_place_let_go`). Ranges are validated
+before use: an empty range, one whose rounded end would pass the top of the
+address space (`loose`), or an ask or view past its buffer's end (`find`,
+`find_view`) is refused, and a `debug_assert` checks that every window handed
+out holds its ask.
+
+Diagnostics (`shadow::stats`, logged once a second by `host::Meter::frame` as
+`shadow memory:` when anything happened): title buffers newly served by
+ranges and logical KiB served by ranges of KiB registered (`logical_bytes`,
+`range_logical_bytes`); whole copies made and KiB allocated; range asks of
+range-served buffers, windows materialised and KiB allocated, window hits
+reused, invalidated and KiB; KiB released; allocation failures; live shadow
+buffers (whole copies, windows and view copies together) and KiB allocated.
+Logical sizes and allocated host capacity are named apart, and allocated is
+not called resident (no resident reading is taken). The `copystat` memory line
+still reports live copies and bytes from `LIVE`.
+
+Measurements (D3DMetal under Wine, `measure_shadow_memory`, ignored by
+default):
+
+- `host.shared_buffer` allocation and map, mean of five: 64 KiB 476 µs, 1 MiB
+503 µs, 4 MiB 730 µs, 16 MiB 1,060 µs, 64 MiB 2,832 µs. This is why small
+buffers keep whole copies and `LARGE` is 16 MiB: a small whole copy costs
+about one window allocation, while a 16 MiB buffer is four windows and its
+whole copy is one allocation and one offset space.
+- Representative 4.25 GiB set of 20 title buffers (4 × 512 MiB, 4 × 256 MiB,
+8 × 128 MiB, 4 × 64 MiB), one 64 KiB range asked in each and a second in
+four: 24 windows materialised (98,304 KiB allocated, 2.2% of the 4,456,448
+KiB logical), 0 whole copies; all 24 first asks in 20.3 ms; a reused window
+ask 0.060 µs; after unregister 0 windows stay in the table, 24 are
+invalidated and 98,304 KiB are released (0 KiB allocated afterwards).
+- Wine title run (D3DMetal, 240 s, account picker at 21–30 fps; the world
+scene was not reached): 1.0 GiB of title buffers registered; the one large
+buffer (174 MiB) is asked through root views and copied whole once
+(178,176 KiB, 0 tail windows); live shadow buffers stay at 2 (182,272 KiB
+allocated) and window asks are reused hundreds of times a second. Before
+the root-view promotion, that buffer's tail windows gave 16 live copies and
+1,216,512 KiB in the first 40 s.
+- The GTA VI world-load diagnostic baseline this targets: host copies of title
+memory 306 MB → 4,469 MB, card memory 1,752 MB → 6,201 MB, host textures
+713 MB, pool 384 MB, RAM shortfall up to 1,395 MB. The 4.25 GiB measurement
+above is synthetic (it reads no title memory); the world-load growth was
+not reproduced in the title run.
+
+Limits: a root view into a range-served buffer promotes it to one whole host
+copy (a tail window per root address cost more; bounding root views to 4 MiB
+windows is Part 5's work); windows are 4 MiB cells unless `VICTORY_WINDOW_KB` is
+set, so one small range allocates 4 MiB of host capacity, of which only the
+pages read are copied; per-view `exact` copies are unchanged; an allocation
+failure is counted and the ask is refused (`None`, as before); no resident
+memory is measured; card-side copies of windows stay opt-in
+(`VICTORY_CARD_WINDOWS_MB`, `VICTORY_WINDOWS_BAR_MB`).
+
 ## Shaders
 
 `victory_shader::ir::build` turns a native program into SSA, one

@@ -90,65 +90,119 @@ copy or a range of one (a window), materialised on demand.
 Small buffers (below `LARGE`, 16 MiB) get one persistent host buffer of their
 size on first use, as before. Large buffers are not copied whole: `register`
 keeps only their metadata (start, length, whether ranges serve them) and
-`decide` marks a large buffer as range-served. The grid is 4 MiB (`WINDOW`;
-`VICTORY_WINDOW_KB` can cut sized asks to 64 KiB–4 MiB). Each ask (`find`,
-`find_view`, `find_any`) is answered by the window table (`LOOSE`, `loose`):
-one host buffer per cell of the title's address space, shared by every ask
-inside it and reused while a list or a slot holds it. `crate::inplace` still
-opens title memory in place where it can (no copy at all).
-`VICTORY_SHADOW_WHOLE=1` restores whole copies for large buffers (comparison
-and fallback only).
+`decide` marks a large buffer as range-served for its whole life. The grid is
+4 MiB (`WINDOW`; `VICTORY_WINDOW_KB` can cut sized asks to 64 KiB–4 MiB).
+Each ask (`find`, `find_view`, `find_any`) is answered by the window table
+(`LOOSE`, `loose_in`), one host buffer per 4 MiB cell of the title's address
+space or a span over the cells an ask crosses, shared by every ask inside it
+and reused while a list or a slot holds it. `crate::inplace` still opens
+title memory in place where it can (no copy at all). `VICTORY_SHADOW_WHOLE=1`
+restores whole copies for large buffers (comparison and fallback only).
+
+Part 5 defines the windows:
+
+- a cell window is 4 MiB aligned on the title's address space (the 4 MiB grid;
+  a sized ask may use a finer grid with `VICTORY_WINDOW_KB`, root views stay
+  on 4 MiB cells). A range inside one cell is served by that cell's window;
+- a request that crosses a window line (a cell boundary) is served by each
+  cell it touches, or, when no cached window holds it, by one contiguous span
+  of the touched cells (`len > grid`): a temporary contiguous representation
+  for one GPU view that needs one address. A span is counted as a cross-window
+  ask (`cross_window`, `spans`, `span_bytes`) and each touched cell is counted
+  as a hit (a cached window already holds it) or a miss;
+- a cached window that already holds the whole ask is reused for it
+  (`covering`, the smallest such window). This covers unaligned asks, partial
+  overlaps and a cell window under a smaller ask. A root view takes its cell
+  window when cached, else a cached window that holds its cell (a span); it
+  never makes a new window over a cached one. At most 256 keys behind the ask
+  are scanned;
+- a new window supersedes the cached windows it wholly contains (a cell
+  window under a new span): they leave the table, are marked invalidated
+  (`Shadow::invalidated`) and are counted (`stats::invalidated`); holders keep
+  their bytes alive until the submission watermark passes (`host::retire`). A
+  cached window the new one only partly overlaps stays cached: two spans that
+  share a cell, or a finer-grid window inside a span, do not evict each other,
+  so alternating asks reuse them instead of allocating and copying a window
+  every time. Windows that only partly overlap duplicate their shared bytes
+  while both are cached;
+- root views (asks without a length, `len <= 1`) stay inside the ask's 4 MiB
+  cell or a cached window that holds it: a large title buffer is never copied
+  whole for them. The Wine title run showed why: its 174 MiB buffer asked
+  through root views made two tail windows of 180 MiB at once and another per
+  new address. With `VICTORY_WINDOW_TAILS=1` a root view may take a tail inside
+  its cell. The root view's descriptor ends at its window's end (the cell
+  boundary, unless an existing span covers the cell), so a title shader that
+  read past the cell through one root view would now read zero or lose writes;
+  the startup-screen run cannot check that;
+- every window names its parent title buffer (`Shadow::parent`: resource and
+  buffer start). Unregistering that buffer takes its windows out of the
+  table at once (`forget_windows`), and windows made outside any buffer that
+  overlap the range go too; a later buffer at the same addresses makes fresh
+  windows and cannot be served stale bytes;
+- cell windows that leave the table or are dropped with nothing holding them
+  go into a small slot pool (`SLOT_POOL`, at most 8 buffers) and are reused
+  for later windows of the same size (`slot_pool_take`), so a dropped and
+  remade cell window costs no new host allocation. Pooled bytes are counted
+  apart from live allocated bytes (`pooled`, `pooled_bytes`); a pooled buffer
+  stops being a live shadow buffer until it is reused.
+
+Each window carries its metadata: the window flag, its parent buffer, start,
+length and allocated capacity, an allocation identity (`Shadow::id`), the
+range asked of it (`asked`: lowest address, highest end), the last use tick
+(`used`), its GPU state and write state (`pending`, `flights`, `before` and
+the optional card side), its lifetime (the `Arc<Shadow>` strong count and
+`host::references` on its buffer) and the invalidation flag.
 
 The memory kinds stay apart:
 
 - original title memory: the ranges `register`/`unregister` names on the
-title's own address space; a reference alone copies nothing;
-- shadow metadata: `Entry` (start, end, `windows`) and window keys
-`(start, len)`; no bytes;
-- materialised host ranges: windows (`Shadow` with `window`) and per-view
-copies (`exact`); host bytes are allocated only when a range is asked for;
+  title's own address space; a reference alone copies nothing;
+- shadow metadata: `Entry` (start, end, `windows`), window keys
+  `(start, len)` and `Shadow` fields; no bytes;
+- materialised host ranges: windows (`Shadow` with `window`; cell windows and
+  spans), pooled slot buffers (no shadow until reused) and per-view copies
+  (`exact`); host bytes are allocated only when a range is asked for;
 - GPU-visible resources: the host buffers shaders read (`Shadow::buffer`,
-`Shadow::gpu` address) and, where the card options are on, their card sides;
+  `Shadow::gpu` address) and, where the card options are on, their card sides;
 - cached data: the before-submission snapshots (`before`, `crate::land`; kept
-between submissions only with `VICTORY_KEEP_SNAPSHOTS=1`).
+  between submissions only with `VICTORY_KEEP_SNAPSHOTS=1`).
 
 Refresh and write-back stay per shadow: the 64 KiB pages the title wrote since
 the last copy come from title memory before a submission (`Shadow::update`),
-and ranges shaders write go back after it (`Shadow::gpu_writes`). A window
-holds one grid cell; the pages copied are those the range covers, and the
-rest is zeroed host memory until asked for (`window_use` with diagnostics).
-A view of a range-served buffer gets a window of the range the view reads
-(`find_view`). A root view (an ask without a length) reads from its address
-to its buffer's end. A range-served buffer asked that way is promoted to one
-whole copy: its windows leave the table (holders keep them until done) and
-`decide` marks it no longer served by ranges (`unrange_buffer`). This
-promotion is skipped while memory is short or the card is over its target
-(`deny_whole_buffers`): then the buffer keeps the tail window it had. The
-Wine title run showed why promotion exists: its 174 MiB buffer asked through
-root views made two tail windows of 180 MiB in the first frames and another
-per new address, six times the buffer. Bounding root views to 4 MiB windows
-is Part 5's work; the window table, `find`/`find_view` and `Shadow::gpu`
-are the points it plugs into.
+and ranges shaders write go back after it (`Shadow::gpu_writes`,
+`Shadow::copy_back`). A window holds one grid cell or a span of cells; the
+pages copied are those the range covers, and the rest is zeroed host memory
+until asked for (`window_use` with diagnostics). A view of a range-served
+buffer gets a window of the range the view reads (`find_view`).
 
 Lifetime: every window or copy is an `Arc<Shadow>`; lists, descriptor slots
-and the pass over the heap hold it while they name it. On `unregister` the
-buffer's windows are taken out of the window table at once (holders keep
-their bytes alive until the submission watermark passes, `host::retire`), so
-a later buffer at the same addresses makes fresh windows and cannot be served
-stale bytes. Idle windows are let go by `let_go_idle`; title memory given up
-or remapped lets in-place views go (`in_place_let_go`). Ranges are validated
-before use: an empty range, one whose rounded end would pass the top of the
-address space (`loose`), or an ask or view past its buffer's end (`find`,
-`find_view`) is refused, and a `debug_assert` checks that every window handed
-out holds its ask.
+and the pass over the heap hold it while they name it. A window removed from
+the table is marked invalidated but keeps its bytes while anything still holds
+it; a superseded window or one whose buffer unregistered is `host::retire`d,
+so its buffer is released only after the GPU work that named it is done (no
+use after free). Idle windows are let go by `let_go_idle`; title memory given
+up or remapped lets in-place views go (`in_place_let_go`). Ranges are
+validated before use: an empty range, one whose rounded end would pass the top
+of the address space (`loose_in`), or an ask or view past its buffer's end
+(`find`, `find_view`) is refused, and a `debug_assert` checks that every
+window handed out holds its ask.
 
 Diagnostics (`shadow::stats`, logged once a second by `host::Meter::frame` as
 `shadow memory:` when anything happened): title buffers newly served by
 ranges and logical KiB served by ranges of KiB registered (`logical_bytes`,
 `range_logical_bytes`); whole copies made and KiB allocated; range asks of
 range-served buffers, windows materialised and KiB allocated, window hits
-reused, invalidated and KiB; KiB released; allocation failures; live shadow
-buffers (whole copies, windows and view copies together) and KiB allocated.
+reused, invalidated (count and KiB); KiB released; allocation failures; live
+shadow buffers (whole copies, windows and view copies together) and KiB
+allocated; then the Part 5 counters: window requests and KiB asked
+(`window_asks`, `asked_bytes`), cross-window requests, spans and their
+contiguous KiB (`cross_window`, `spans`, `span_bytes`), cell hits and misses
+(`cell_hits`, `cell_misses`), KiB copied from title memory on refresh
+(`copied_bytes`), active windows cached in the table now (`active_windows`), slot buffers
+reused and their KiB (`slots_reused`, `slot_bytes`), and KiB pooled in how
+many buffers (`pooled`, `pooled_bytes`). `copied_bytes` counts the copies of
+`Shadow::copy` (the host refresh path); the opt-in card-window fetch paths are
+not counted.
 Logical sizes and allocated host capacity are named apart, and allocated is
 not called resident (no resident reading is taken). The `copystat` memory line
 still reports live copies and bytes from `LIVE`.
@@ -156,38 +210,47 @@ still reports live copies and bytes from `LIVE`.
 Measurements (D3DMetal under Wine, `measure_shadow_memory`, ignored by
 default):
 
-- `host.shared_buffer` allocation and map, mean of five: 64 KiB 476 µs, 1 MiB
-503 µs, 4 MiB 730 µs, 16 MiB 1,060 µs, 64 MiB 2,832 µs. This is why small
+- `host.shared_buffer` allocation and map, mean of five: 64 KiB 464 µs, 1 MiB
+339 µs, 4 MiB 1,224 µs, 16 MiB 908 µs, 64 MiB 2,464 µs. This is why small
 buffers keep whole copies and `LARGE` is 16 MiB: a small whole copy costs
 about one window allocation, while a 16 MiB buffer is four windows and its
 whole copy is one allocation and one offset space.
 - Representative 4.25 GiB set of 20 title buffers (4 × 512 MiB, 4 × 256 MiB,
 8 × 128 MiB, 4 × 64 MiB), one 64 KiB range asked in each and a second in
-four: 24 windows materialised (98,304 KiB allocated, 2.2% of the 4,456,448
-KiB logical), 0 whole copies; all 24 first asks in 20.3 ms; a reused window
-ask 0.060 µs; after unregister 0 windows stay in the table, 24 are
-invalidated and 98,304 KiB are released (0 KiB allocated afterwards).
-- Wine title run (D3DMetal, 240 s, account picker at 21–30 fps; the world
-scene was not reached): 1.0 GiB of title buffers registered; the one large
-buffer (174 MiB) is asked through root views and copied whole once
-(178,176 KiB, 0 tail windows); live shadow buffers stay at 2 (182,272 KiB
-allocated) and window asks are reused hundreds of times a second. Before
-the root-view promotion, that buffer's tail windows gave 16 live copies and
-1,216,512 KiB in the first 40 s.
+four: 24 cell windows materialised (98,304 KiB allocated, 2.2% of the
+4,456,448 KiB logical), 0 whole copies; all 24 first asks in 19.6 ms; a
+reused window ask 0.058 µs; 2,024 range asks counted and 2,000 reused window
+asks; after unregister 0 windows stay in the table, 24 are invalidated
+(98,304 KiB), and after the holders are dropped and the submission watermark
+passes: 0 KiB live allocated, 65,536 KiB released and 32,768 KiB pooled in 8
+slot buffers (the pool keeps at most 8 buffers); 0 KiB copied from title
+memory because the asks alone copy nothing until a refresh.
+- Wine title run (D3DMetal, 240 s): 1,098,997 KiB (1.05 GiB) of title buffers registered at the end; the one large buffer (174 MiB) was served by ranges (178,176 KiB), with 0 whole copies of it and 45 small-buffer whole copies in all (24,768 KiB). 36 windows were materialised in all (159,744 KiB: 33 cell windows and 3 spans of 8 MiB), 114,300 window hits were reused, 3 cross-window requests made 3 spans (24,576 KiB) with 2 cell hits and 4 cell misses, 4 windows were invalidated (16,384 KiB), 2 slot buffers were reused (8,192 KiB), 0 KiB pooled at the end and 0 allocation failures. Live shadow buffers peaked at 81 (179,433 KiB allocated, not resident), with 32 windows cached at the end; 0 KiB was released. 114,336 window requests asked 62,178,598 KiB (about 59 GiB) and 8,045,538 KiB (about 7.7 GiB) were copied from title memory on refresh. The title stayed at 30.0-30.6 fps with 13 draws a frame on the startup screen, then moved past it into a scene change (6-12 draws a frame, 15.4-31.5 fps, compute shaders compiled) where the spans appeared; at the end it slowed to 0.3 fps (3,932.8 ms) at 5 draws and 1.4 fps (729.1 ms) at 3 draws while 11 mesh shader pipelines failed to compile under Wine/D3DMetal and were marked no-op, and the 240 s timeout ended the run before a playable world. The window was not viewed: the startup screen and the world-load stages (Prestream) are not confirmed, and the 4.5 GB host-copy baseline is not comparable because the world was not reached.
 - The GTA VI world-load diagnostic baseline this targets: host copies of title
-memory 306 MB → 4,469 MB, card memory 1,752 MB → 6,201 MB, host textures
-713 MB, pool 384 MB, RAM shortfall up to 1,395 MB. The 4.25 GiB measurement
-above is synthetic (it reads no title memory); the world-load growth was
-not reproduced in the title run.
+memory 306 MB → 4,469 MB (about 4.5 GB), card memory 1,752 MB → 6,201 MB
+(about 6.2 GB), host textures 713 MB, pool 384 MB, RAM shortfall up to
+1,395 MB, the Metal `required > max` warning and the Prestream stage. None of
+these was re-measured in-game: the 4.25 GiB measurement above is synthetic (it
+does not refresh from title memory; the addresses are not backed by title
+memory), and the world-load growth and the Prestream stage were not reproduced
+in the Wine title run.
 
-Limits: a root view into a range-served buffer promotes it to one whole host
-copy (a tail window per root address cost more; bounding root views to 4 MiB
-windows is Part 5's work); windows are 4 MiB cells unless `VICTORY_WINDOW_KB` is
-set, so one small range allocates 4 MiB of host capacity, of which only the
-pages read are copied; per-view `exact` copies are unchanged; an allocation
-failure is counted and the ask is refused (`None`, as before); no resident
-memory is measured; card-side copies of windows stay opt-in
-(`VICTORY_CARD_WINDOWS_MB`, `VICTORY_WINDOWS_BAR_MB`).
+Limits: a span duplicates the touched cells' bytes while it is alive (wholly
+contained cell windows leave the table, holders keep theirs until retired),
+and two windows that only partly overlap (two spans sharing a cell) duplicate
+their shared cell while both are cached; covering reuse scans at most 256 keys
+behind the ask; the slot pool keeps at most 8 buffers (32 MiB for 4 MiB cells)
+and releases the rest; a root view's descriptor ends at its window's end (the
+4 MiB cell boundary, or an existing spanning window), which bounds what a
+shader reaches through that view; windows are
+4 MiB cells unless `VICTORY_WINDOW_KB` is set, so one small range allocates
+4 MiB of host capacity, of which only the pages read are copied; per-view
+`exact` copies are unchanged; an allocation failure is counted and the ask is
+refused (`None`, as before); no resident memory is measured; card-side copies
+of windows stay opt-in (`VICTORY_CARD_WINDOWS_MB`, `VICTORY_WINDOWS_BAR_MB`).
+Part 5 does not add an adaptive memory-pressure policy (Part 6), command-list
+splitting, crash recovery or unified GPU diagnostics; the GTA VI world scene
+was not reached in the Wine title run.
 
 ## Shaders
 

@@ -24,16 +24,29 @@
 //! physical-page views), all of it where neither works. Ranges shaders write
 //! go back to title memory after the submission ([`Shadow::gpu_writes`]).
 //!
-//! Part 5 (4 MiB windowed access) builds on the same windows: a window is
-//! already the unit of allocation, refresh, keep and release; it needs a
-//! fixed 4 MiB slot and a remap on a miss rather than a new copy per range.
+//! Part 5 (4 MiB windowed access) makes the window a fixed cell of the grid
+//! ([`window`], 4 MiB by default): a range inside one cell is served by that
+//! cell's window, and a range across cells by one contiguous span of the
+//! cells it touches (a temporary contiguous representation for a GPU view
+//! that needs one address). A cached window that already holds the whole
+//! ask is reused for it; a new window supersedes the cached windows it
+//! wholly contains in the table (holders keep theirs until the submission
+//! watermark passes; partly overlapping windows stay cached and do not evict
+//! each other). Root views (asks without a length) stay inside the ask's
+//! 4 MiB cell or a cached window that holds it: a large title buffer is never
+//! copied whole for them. Every window names its
+//! parent title buffer, and unregistering that buffer takes its windows out
+//! of the table at once. Cell windows that leave the table with nothing
+//! holding them go into a small slot pool ([`SLOT_POOL_MOST`]) and are reused for
+//! later windows of the same size. Part 6 (adaptive memory pressure) builds
+//! on the same windows and pool.
 //!
 //! shortcut: only the ranges draws are known to read are brought up to
 //! date (vertex and index buffer views, constant buffers in tables, root
 //! descriptors, buffer views in tables).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -60,6 +73,16 @@ pub(crate) mod stats {
     static INVALIDATED_BYTES: AtomicU64 = AtomicU64::new(0);
     static RELEASED_BYTES: AtomicU64 = AtomicU64::new(0);
     static ALLOC_FAILED: AtomicU64 = AtomicU64::new(0);
+    static WINDOW_ASKS: AtomicU64 = AtomicU64::new(0);
+    static CROSS_WINDOW: AtomicU64 = AtomicU64::new(0);
+    static SPANS: AtomicU64 = AtomicU64::new(0);
+    static SPAN_BYTES: AtomicU64 = AtomicU64::new(0);
+    static CELL_HITS: AtomicU64 = AtomicU64::new(0);
+    static CELL_MISSES: AtomicU64 = AtomicU64::new(0);
+    static ASKED_BYTES: AtomicU64 = AtomicU64::new(0);
+    static COPIED_BYTES: AtomicU64 = AtomicU64::new(0);
+    static SLOTS_REUSED: AtomicU64 = AtomicU64::new(0);
+    static SLOT_BYTES: AtomicU64 = AtomicU64::new(0);
 
     /// A title buffer of `len` bytes is registered.
     pub(super) fn registered(len: u64) {
@@ -80,10 +103,47 @@ pub(crate) mod stats {
         LOGICAL_RANGES.fetch_add(len, Relaxed);
     }
 
-    /// A range-served title buffer of `len` bytes was promoted to a whole
-    /// copy (asked through a root view: no length).
-    pub(super) fn unrange_buffer(len: u64) {
-        LOGICAL_RANGES.fetch_sub(len, Relaxed);
+    /// A request served by a window (a cache hit, a cached window reused, or
+    /// a new window materialised).
+    pub(super) fn window_ask() {
+        WINDOW_ASKS.fetch_add(1, Relaxed);
+    }
+
+    /// A request that crosses a window line.
+    pub(super) fn cross_window() {
+        CROSS_WINDOW.fetch_add(1, Relaxed);
+    }
+
+    /// A cell of a cross-window request had a cached window already, or not.
+    pub(super) fn cell_hit() {
+        CELL_HITS.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn cell_miss() {
+        CELL_MISSES.fetch_add(1, Relaxed);
+    }
+
+    /// A contiguous span window of `bytes` was allocated for a cross-window
+    /// request (the temporary contiguous representation of those cells).
+    pub(super) fn span(bytes: u64) {
+        SPANS.fetch_add(1, Relaxed);
+        SPAN_BYTES.fetch_add(bytes, Relaxed);
+    }
+
+    /// `bytes` were asked of title memory windows in all.
+    pub(super) fn asked(bytes: u64) {
+        ASKED_BYTES.fetch_add(bytes, Relaxed);
+    }
+
+    /// `bytes` were copied from title memory into a shadow copy or window.
+    pub(super) fn copied(bytes: u64) {
+        COPIED_BYTES.fetch_add(bytes, Relaxed);
+    }
+
+    /// A pooled window host buffer of `bytes` was reused for a new window.
+    pub(super) fn slot_reused(bytes: u64) {
+        SLOTS_REUSED.fetch_add(1, Relaxed);
+        SLOT_BYTES.fetch_add(bytes, Relaxed);
     }
 
     /// A whole host copy of `bytes` was allocated for a title buffer.
@@ -139,6 +199,21 @@ pub(crate) mod stats {
         pub(crate) invalidated_bytes: u64,
         pub(crate) released_bytes: u64,
         pub(crate) alloc_failed: u64,
+        pub(crate) window_asks: u64,
+        pub(crate) cross_window: u64,
+        pub(crate) spans: u64,
+        pub(crate) span_bytes: u64,
+        pub(crate) cell_hits: u64,
+        pub(crate) cell_misses: u64,
+        pub(crate) asked_bytes: u64,
+        pub(crate) copied_bytes: u64,
+        pub(crate) slots_reused: u64,
+        pub(crate) slot_bytes: u64,
+        /// Slot buffers kept for reuse now, and their bytes.
+        pub(crate) pooled: u64,
+        pub(crate) pooled_bytes: u64,
+        /// Windows cached in the window table now (cell windows and spans).
+        pub(crate) active_windows: u64,
         /// Logical bytes of registered title buffers now.
         pub(crate) logical_bytes: u64,
         /// Logical bytes of the title buffers served by ranges now.
@@ -152,7 +227,17 @@ pub(crate) mod stats {
     impl Stats {
         /// Whether anything happened since the last take.
         pub(crate) fn any(&self) -> bool {
-            self.range_buffers + self.whole_made + self.range_asks + self.materialised + self.reused + self.invalidated + self.alloc_failed > 0
+            self.range_buffers
+                + self.whole_made
+                + self.range_asks
+                + self.materialised
+                + self.reused
+                + self.invalidated
+                + self.alloc_failed
+                + self.cross_window
+                + self.spans
+                + self.slots_reused
+                + self.copied_bytes > 0
         }
 
         /// One line: logical sizes and allocated host capacity are named apart.
@@ -160,7 +245,9 @@ pub(crate) mod stats {
             format!(
                 "shadow memory: {} title buffers newly served by ranges; now {} KiB logical served by ranges of {} KiB registered; \
                  {} whole copies made ({} KiB allocated); {} range asks of range-served buffers, {} windows materialised ({} KiB allocated), \
-                 {} window hits reused, {} invalidated ({} KiB); {} KiB released; {} allocation failures; live shadow buffers {} ({} KiB allocated, not resident)",
+                 {} window hits reused, {} invalidated ({} KiB); {} KiB released; {} allocation failures; live shadow buffers {} ({} KiB allocated, not resident); \
+                 {} requests asked {} KiB, {} cross-window ({} spans, {} KiB contiguous), {} cell hits, {} cell misses; \
+                 {} KiB copied from title memory; {} active windows cached in the table; {} slot buffers reused ({} KiB), {} KiB pooled in {} buffers",
                 self.range_buffers,
                 self.range_logical_bytes >> 10,
                 self.logical_bytes >> 10,
@@ -176,12 +263,32 @@ pub(crate) mod stats {
                 self.alloc_failed,
                 self.live_copies,
                 self.live_allocated >> 10,
+                self.window_asks,
+                self.asked_bytes >> 10,
+                self.cross_window,
+                self.spans,
+                self.span_bytes >> 10,
+                self.cell_hits,
+                self.cell_misses,
+                self.copied_bytes >> 10,
+                self.active_windows,
+                self.slots_reused,
+                self.slot_bytes >> 10,
+                self.pooled_bytes >> 10,
+                self.pooled,
             )
         }
     }
 
     /// The counters since the last call; the gauges as they are now.
     pub(crate) fn take() -> Stats {
+        let (pooled, pooled_bytes) = super::slot_pool_stats();
+        let active_windows = super::LOOSE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|shadow| shadow.place.is_none())
+            .count() as u64;
         Stats {
             range_buffers: RANGE_BUFFERS.swap(0, Relaxed),
             whole_made: WHOLE_MADE.swap(0, Relaxed),
@@ -194,6 +301,19 @@ pub(crate) mod stats {
             invalidated_bytes: INVALIDATED_BYTES.swap(0, Relaxed),
             released_bytes: RELEASED_BYTES.swap(0, Relaxed),
             alloc_failed: ALLOC_FAILED.swap(0, Relaxed),
+            window_asks: WINDOW_ASKS.swap(0, Relaxed),
+            cross_window: CROSS_WINDOW.swap(0, Relaxed),
+            spans: SPANS.swap(0, Relaxed),
+            span_bytes: SPAN_BYTES.swap(0, Relaxed),
+            cell_hits: CELL_HITS.swap(0, Relaxed),
+            cell_misses: CELL_MISSES.swap(0, Relaxed),
+            asked_bytes: ASKED_BYTES.swap(0, Relaxed),
+            copied_bytes: COPIED_BYTES.swap(0, Relaxed),
+            slots_reused: SLOTS_REUSED.swap(0, Relaxed),
+            slot_bytes: SLOT_BYTES.swap(0, Relaxed),
+            pooled,
+            pooled_bytes,
+            active_windows,
             logical_bytes: LOGICAL.load(Relaxed),
             range_logical_bytes: LOGICAL_RANGES.load(Relaxed),
             live_copies: super::LIVE[0].load(Relaxed),
@@ -218,6 +338,66 @@ fn shared(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, *mut u
         stats::alloc_failed();
     }
     made
+}
+
+/// The most cell windows kept for reuse in the slot pool: 8 (32 MiB at the
+/// default 4 MiB window). A released cell window of a standard size is put
+/// back instead of freed, and the next window of that size takes it with
+/// the same host buffer and mapping, fresh metadata and copy state; the
+/// pool never holds GPU-visible data that a list or a slot can still reach
+/// (windows leave the table and are retired only when nothing holds them).
+const SLOT_POOL_MOST: usize = 8;
+
+/// A window host buffer kept for reuse: its resource, mapping and size.
+struct Pooled {
+    buffer: ID3D12Resource,
+    data: *mut u8,
+    len: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded, and a pooled mapping is handed
+// to one window at a time under the pool's lock.
+unsafe impl Send for Pooled {}
+
+static SLOT_POOL: Mutex<Vec<Pooled>> = Mutex::new(Vec::new());
+static SLOT_POOL_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// A pooled host buffer of `len` bytes, if there is one.
+fn slot_pool_take(len: u64) -> Option<Pooled> {
+    let mut pool = SLOT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let at = pool.iter().position(|slot| slot.len == len)?;
+    let slot = pool.swap_remove(at);
+    SLOT_POOL_BYTES.fetch_sub(slot.len, Ordering::Relaxed);
+    Some(slot)
+}
+
+/// Keeps a released window host buffer of `len` bytes for reuse, if the pool
+/// has room; false when the caller must release it.
+fn slot_pool_give(buffer: ID3D12Resource, data: *mut u8, len: u64) -> bool {
+    let mut pool = SLOT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() >= SLOT_POOL_MOST {
+        return false;
+    }
+    pool.push(Pooled { buffer, data, len });
+    SLOT_POOL_BYTES.fetch_add(len, Ordering::Relaxed);
+    true
+}
+
+/// Pooled slot buffers now: how many, and their bytes.
+fn slot_pool_stats() -> (u64, u64) {
+    let pool = SLOT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    (pool.len() as u64, pool.iter().map(|slot| slot.len).sum())
+}
+
+/// (Tests) Drops every pooled slot buffer, so tests see a known pool.
+#[cfg(test)]
+pub(crate) fn slot_pool_clear() {
+    let gone: Vec<Pooled> = {
+        let mut pool = SLOT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        SLOT_POOL_BYTES.store(0, Ordering::Relaxed);
+        std::mem::take(&mut *pool)
+    };
+    drop(gone);
 }
 
 /// `VICTORY_SHADOW_WHOLE=1`: large title buffers get whole host copies again
@@ -389,6 +569,13 @@ pub(crate) struct Shadow {
     card: Option<Card>,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
+    /// For a window: the title buffer it was made for, as (resource, start),
+    /// or `None` for title memory outside any buffer. Its buffer's
+    /// `unregister` takes the window out of the table by this name.
+    parent: Option<(usize, u64)>,
+    /// Whether the window left the window table (invalidated): holders keep
+    /// it until their GPU work completes; no new ask is given it.
+    invalidated: AtomicBool,
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
@@ -2830,8 +3017,19 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        // A released cell window of a standard size goes into the slot pool
+        // instead of being freed; the allocation stays counted in the pool
+        // and is counted live again when a later window takes it.
+        let pooled = self.window
+            && !self.mapped
+            && self.card.is_none()
+            && self.capacity == self.len
+            && (self.len == WINDOW || self.len == window())
+            && slot_pool_give(self.buffer.clone(), self.data, self.len);
         ALLOCATED.fetch_sub(self.capacity, Ordering::Relaxed);
-        stats::released(self.capacity);
+        if !pooled {
+            stats::released(self.capacity);
+        }
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
@@ -3180,6 +3378,7 @@ pub(crate) fn let_go_idle() {
         });
     }
     for shadow in gone {
+        shadow.invalidated.store(true, Ordering::Relaxed);
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
         stats::invalidated(shadow.len);
@@ -3270,6 +3469,25 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// (Tests) Whether the window left the window table (invalidated).
+    #[cfg(test)]
+    pub(crate) fn invalidated(&self) -> bool {
+        self.invalidated.load(Ordering::Relaxed)
+    }
+
+    /// (Tests) The title buffer a window was made for, as (resource, start).
+    #[cfg(test)]
+    pub(crate) fn parent(&self) -> Option<(usize, u64)> {
+        self.parent
+    }
+
+    /// (Tests) The title range asked of the window so far, if any.
+    #[cfg(test)]
+    pub(crate) fn asked_range(&self) -> Option<(u64, u64)> {
+        let (lo, hi) = (self.asked[0].load(Ordering::Relaxed), self.asked[1].load(Ordering::Relaxed));
+        (lo < hi).then_some((lo, hi))
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
@@ -3339,6 +3557,8 @@ impl Shadow {
             },
             card: None,
             window: false,
+            parent: None,
+            invalidated: AtomicBool::new(false),
             changes_only: Default::default(),
             mapped: false,
             place: None,
@@ -4452,6 +4672,9 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if to > from {
+            stats::copied((to - from) as u64);
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
@@ -5237,7 +5460,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     let end = entry.end;
     stats::unregistered(len, entry.windows);
     drop(entry);
-    let gone = forget_windows(start, end);
+    let gone = forget_windows(resource, start, end);
     if !gone.is_empty() {
         let bytes: u64 = gone.iter().map(|s| s.len).sum();
         tracing::debug!(
@@ -5293,6 +5516,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     }
     let n = gone.len() as u64;
     for shadow in gone {
+        shadow.invalidated.store(true, Ordering::Relaxed);
         stats::invalidated(shadow.len);
         crate::host::retire(shadow);
     }
@@ -5355,9 +5579,16 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
         _ => return None,
     }
     drop(map);
-    let named = window_of(address, end, window());
+    // A root view (an ask without a length) is cached on the 4 MiB cell grid
+    // whatever `VICTORY_WINDOW_KB` says ([`loose_in`]); any cached window
+    // that holds the ask (its cell window, a tail, a span) answers.
+    let grid = if len <= 1 { WINDOW } else { window() };
+    let named = window_of(address, end, grid);
     let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-    loose.get(&named).cloned()
+    if let Some(shadow) = loose.get(&named) {
+        return Some(shadow.clone());
+    }
+    covering(&loose, address, end)
 }
 
 /// The smallest title buffer that is served by ranges instead of a whole
@@ -5383,26 +5614,39 @@ enum Served {
     Windows,
 }
 
-/// The windows of the title memory `[start, end)` that are not in place,
-/// taken out of the window table. Holders (lists, slots) keep their bytes.
-fn forget_windows(start: u64, end: u64) -> Vec<Arc<Shadow>> {
+/// The windows of the title buffer `resource` at `start` that are not in
+/// place, taken out of the window table (and marked invalidated). A window
+/// belongs to the buffer it was made for (`Shadow::parent`); windows of
+/// title memory outside buffers that overlap `[start, end)` go too. Holders
+/// (lists, slots) keep their bytes until the submission watermark passes.
+fn forget_windows(resource: usize, start: u64, end: u64) -> Vec<Arc<Shadow>> {
     let mut loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     let keys: Vec<(u64, u64)> = loose
         .iter()
-        .filter(|(key, shadow)| shadow.place.is_none() && key.0 < end && key.0 + key.1 > start)
+        .filter(|(key, shadow)| {
+            if shadow.place.is_some() {
+                return false;
+            }
+            match shadow.parent {
+                Some(parent) => parent == (resource, start),
+                None => key.0 < end && key.0.saturating_add(key.1) > start,
+            }
+        })
         .map(|(key, _)| *key)
         .collect();
-    keys.into_iter().filter_map(|key| loose.remove(&key)).collect()
+    let gone: Vec<Arc<Shadow>> = keys.into_iter().filter_map(|key| loose.remove(&key)).collect();
+    for shadow in &gone {
+        shadow.invalidated.store(true, Ordering::Relaxed);
+    }
+    gone
 }
 
 /// Decides the copy of the title buffer whose entry is `entry` at `key`
 /// (it has none yet): its whole copy, title memory in place, or — large,
-/// with the card over its target or RAM short, or by default (Part 4) —
-/// served as windows ([`Served::Windows`]). `whole` forces a whole copy:
-/// for a root view (an ask without a length), which reads to the buffer's
-/// end, one tail window per address would cost more than the copy. `None`
-/// when no copy could be made.
-fn decide(key: (u64, usize), entry: &mut Entry, whole: bool) -> Option<Served> {
+/// with the card over its target or RAM short, or by default (Part 4/5) —
+/// served as windows ([`Served::Windows`]). `None` when no copy could be
+/// made.
+fn decide(key: (u64, usize), entry: &mut Entry) -> Option<Served> {
     if let Some(shadow) = &entry.shadow {
         return Some(Served::Whole(shadow.clone()));
     }
@@ -5415,15 +5659,14 @@ fn decide(key: (u64, usize), entry: &mut Entry, whole: bool) -> Option<Served> {
     // copied whole: in place if the title asked for it and the memory can
     // be opened (`crate::inplace::place_for`), else the ranges asked of it
     // are served as windows ([`loose`]), as memory outside title buffers
-    // is. A range-served buffer is served so for its life, except that a
-    // root view promotes it to one whole copy — only while memory allows a
-    // whole copy; under pressure it keeps the tail window it had.
+    // is. A range-served buffer is served so for its life; a root view of
+    // it is bounded to its 4 MiB cell window too, never a whole copy.
     let memory = host.video_memory();
     let denied = crate::cardmem::deny_whole_buffers(memory);
-    if entry.windows && (!whole || denied) {
+    if entry.windows {
         return Some(Served::Windows);
     }
-    if !whole && !copies_whole(len, denied) {
+    if !copies_whole(len, denied) {
         if let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
             entry.shadow = Some(shadow.clone());
@@ -5457,7 +5700,7 @@ fn decide(key: (u64, usize), entry: &mut Entry, whole: bool) -> Option<Served> {
                 tracing::info!(
                     start = format_args!("{:#x}", key.0),
                     len,
-                    "a large title buffer of {} KiB is served by ranges (no whole host copy): its asked ranges are windows of {} KiB cells or in place; {} so far, frame {}",
+                    "a large title buffer of {} KiB is served by ranges (no whole host copy): its asked ranges are windows of {} KiB cells (root views bounded to their cell, ranges across cells as spans) or in place; {} so far, frame {}",
                     len >> 10,
                     window() >> 10,
                     n,
@@ -5467,27 +5710,12 @@ fn decide(key: (u64, usize), entry: &mut Entry, whole: bool) -> Option<Served> {
         }
         return Some(Served::Windows);
     }
-    // A range-served buffer a root view promoted: the windows made so far
-    // are redundant beside the whole copy. They leave the table once the
-    // copy is made (holders keep theirs meanwhile); a failed allocation
-    // leaves the buffer as it was.
-    let promote = |entry: &mut Entry| {
-        if entry.windows {
-            entry.windows = false;
-            stats::unrange_buffer(len);
-            for gone in forget_windows(key.0, entry.end) {
-                stats::invalidated(gone.len);
-                crate::host::retire(gone);
-            }
-        }
-    };
     let big = cards() && (size >= card_limits().0 || card_all());
     // In place, if asked for and the memory can be opened
     // (`crate::inplace::place_for`): the buffer is the title's own
     // memory. Not the big ones `cards` puts in the card's memory: those
     // are read too often to stay in the PC's.
     if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-        promote(entry);
         let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
         entry.shadow = Some(shadow.clone());
         return Some(Served::Whole(shadow));
@@ -5495,7 +5723,6 @@ fn decide(key: (u64, usize), entry: &mut Entry, whole: bool) -> Option<Served> {
     let (buffer, data) = shared(host, size)?;
     crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
     stats::whole_made(size);
-    promote(entry);
     // A big one, with `cards`: shaders get a buffer in the card's own
     // memory, and the one just made is the CPU's side.
     let (buffer, card) = match card_for(size) {
@@ -5562,23 +5789,18 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             }
             // Served as windows (`decide`): the range asked is a window of
             // it, as memory outside title buffers is. An ask without a
-            // length (a root view) reads from its address to its buffer's
-            // end: its window reaches there, not only to the end of its
-            // 4 MiB cell.
-            Some((_, Entry { shadow: None, windows: true, .. })) => {
-                if len > 1 {
-                    drop(map);
-                    stats::range_ask();
-                    return loose(address, end, false, any);
-                }
-                // A root view (no length) reads to the buffer's end: the
-                // write path below promotes the buffer to a whole copy
-                // instead of making a tail window for this address.
+            // length (a root view) is bounded to the ask's 4 MiB cell
+            // window, never a whole copy of the buffer.
+            Some((key, Entry { shadow: None, windows: true, .. })) => {
+                let parent = Some((key.1, key.0));
+                drop(map);
+                stats::range_ask();
+                return loose_in(parent, address, end, len <= 1, any);
             }
             Some(_) => {}
             None => {
                 drop(map);
-                return loose(address, end, len <= 1, any);
+                return loose_in(None, address, end, len <= 1, any);
             }
         }
     }
@@ -5591,16 +5813,16 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any);
+        return loose_in(None, address, end, len <= 1, any);
     };
+    let parent = Some((key.1, key.0));
     let entry = map.get_mut(&key)?;
-    match decide(key, entry, len <= 1)? {
+    match decide(key, entry)? {
         Served::Whole(shadow) => Some(shadow),
         Served::Windows => {
-            let end = if len <= 1 { entry.end } else { end };
             drop(map);
             stats::range_ask();
-            loose(address, end, len <= 1, any)
+            loose_in(parent, address, end, len <= 1, any)
         }
     }
 }
@@ -5609,12 +5831,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 /// buffer `[address, buffer_end)`, cut to the buffer: `None` if the view
 /// lies past it (the whole copy, if there is one, leaves views past its end
 /// to `buffer_view_ok`).
-fn window_of_view(address: u64, buffer_end: u64, start: u64, end: u64) -> Option<Arc<Shadow>> {
+fn window_of_view(parent: Option<(usize, u64)>, address: u64, buffer_end: u64, start: u64, end: u64) -> Option<Arc<Shadow>> {
     let (from, to) = (start.max(address), end.min(buffer_end));
     if from >= to {
         return None;
     }
-    loose(from, to, false, false)
+    loose_in(parent, from, to, false, false)
 }
 
 /// The copy for a view that reads `[start, start + bytes)` of the title
@@ -5640,15 +5862,16 @@ pub(crate) fn find_view(address: u64, len: u64, start: u64, bytes: u64) -> Optio
                 }
                 return Some(shadow.clone());
             }
-            Some((_, Entry { shadow: None, windows: true, .. })) => {
+            Some((key, Entry { shadow: None, windows: true, .. })) => {
+                let parent = Some((key.1, key.0));
                 drop(map);
                 stats::range_ask();
-                return window_of_view(address, buffer_end, start, end);
+                return window_of_view(parent, address, buffer_end, start, end);
             }
             Some(_) => {}
             None => {
                 drop(map);
-                return loose(start, end, false, false);
+                return loose_in(None, start, end, false, false);
             }
         }
     }
@@ -5661,15 +5884,16 @@ pub(crate) fn find_view(address: u64, len: u64, start: u64, bytes: u64) -> Optio
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(start, end, false, false);
+        return loose_in(None, start, end, false, false);
     };
+    let parent = Some((key.1, key.0));
     let entry = map.get_mut(&key)?;
-    match decide(key, entry, false)? {
+    match decide(key, entry)? {
         Served::Whole(shadow) => Some(shadow),
         Served::Windows => {
             drop(map);
             stats::range_ask();
-            window_of_view(address, buffer_end, start, end)
+            window_of_view(parent, address, buffer_end, start, end)
         }
     }
 }
@@ -5895,14 +6119,40 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
-fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+/// The smallest window in `map` that holds the whole ask `[address, end)`:
+/// a span over the ask's cells, or a cell window under it. Titles ask the
+/// same bytes again and again under different ranges and lengths; an
+/// existing window that already holds the ask is reused for it (partial
+/// overlap), never a second copy of those bytes beside it. Up to 256 keys
+/// behind the ask are tried (enough for any window a title buffer makes).
+fn covering(map: &BTreeMap<(u64, u64), Arc<Shadow>>, address: u64, end: u64) -> Option<Arc<Shadow>> {
+    let need = end.checked_sub(address)?;
+    map.range(..=(address, u64::MAX))
+        .rev()
+        .take(256)
+        .filter(|((start, len), _)| *len >= need && *start <= address && start.saturating_add(*len) >= end)
+        .min_by_key(|((_, len), _)| *len)
+        .map(|(_, shadow)| shadow.clone())
+}
+
+/// The window for an ask of title memory `[address, end)`: a cached window
+/// that holds the ask, or a new one. `parent` is the title buffer the ask
+/// belongs to, if any (a window names its parent and goes from the table
+/// when that buffer unregisters). `unsized_ask` is an ask without a length
+/// (a root view): it stays inside one 4 MiB cell whatever the grid; `any`
+/// lets a finer grid take any cached window in the ask's cell.
+fn loose_in(parent: Option<(usize, u64)>, address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     // A window rounds its end up to its grid: an empty range, or one whose
     // rounded end would pass the top of the address space, makes none.
     if address >= end || end.checked_add(WINDOW - 1).is_none() {
         return None;
     }
+    let grid = if unsized_ask { WINDOW } else { window() };
     let (cell, _) = window_of(address, end, WINDOW);
-    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    let named = window_of(address, end, grid);
+    // A request across a window line: the cells it touches are the windows
+    // it needs; when no cached window holds it, one contiguous span of those
+    // cells is made for the GPU view that needs one address.
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         debug_assert!(
@@ -5922,6 +6172,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         if shadow.asked[1].load(Ordering::Relaxed) < end {
             shadow.asked[1].fetch_max(end, Ordering::Relaxed);
         }
+        stats::window_ask();
+        stats::asked(end - address);
         if unsized_ask {
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
@@ -5934,8 +6186,22 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             note(shadow);
             return Some(shadow.clone());
         }
+        // Partial overlap: a window already there that holds the whole ask
+        // (a span over the ask's cells, or a cell window under it). A root
+        // view takes its cell window when cached, else a cached window that
+        // holds its cell (a span): it never makes a new one over a span.
+        if let Some(shadow) = covering(&map, address, end) {
+            stats::reused();
+            note(&shadow);
+            return Some(shadow);
+        }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    if !(any && fine()) && let Some(shadow) = covering(&map, address, end) {
+        stats::reused();
+        note(&shadow);
+        return Some(shadow);
+    }
     let (start, len) = if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
@@ -5953,12 +6219,47 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
+    // A new window over this range: count its cells (a hit is a cell that
+    // has a cached window already) before it supersedes the cached windows
+    // it wholly contains in the table (holders keep theirs until their GPU
+    // work is done). A window it only partly overlaps stays cached: two
+    // spans sharing a cell, or a finer-grid window inside a span, do not
+    // evict each other, so alternating asks reuse them instead of making a
+    // new window every time.
+    if len > grid {
+        stats::cross_window();
+        for at in (0..len).step_by(grid as usize) {
+            let (lo, hi) = (start + at, start + at + grid);
+            if map.keys().any(|&(s, l)| s <= lo && s.saturating_add(l) >= hi && l >= grid) {
+                stats::cell_hit();
+            } else {
+                stats::cell_miss();
+            }
+        }
+    }
+    let admit = |map: &mut BTreeMap<(u64, u64), Arc<Shadow>>, shadow: &Arc<Shadow>| {
+        let over: Vec<(u64, u64)> = map
+            .iter()
+            .filter(|(key, s)| s.place.is_none() && key.0 >= start && key.0.saturating_add(key.1) <= start + len)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in over {
+            if let Some(gone) = map.remove(&key) {
+                gone.invalidated.store(true, Ordering::Relaxed);
+                stats::invalidated(gone.len);
+                crate::host::retire(gone);
+            }
+        }
+        map.insert((start, len), shadow.clone());
+    };
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::inplace::place_for(start, len, true) {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        let mut shadow = Shadow::placed(placed, start, len, true);
+        shadow.parent = parent;
+        let shadow = Arc::new(shadow);
         note(&shadow);
-        map.insert((start, len), shadow.clone());
+        admit(&mut map, &shadow);
         return Some(shadow);
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
@@ -5969,14 +6270,25 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let mut shadow = Shadow::new(buffer, data, gpu, start, len, len);
         shadow.window = true;
         shadow.mapped = true;
+        shadow.parent = parent;
         let shadow = Arc::new(shadow);
         stats::materialised(len);
+        if len > grid {
+            stats::span(len);
+        }
         note(&shadow);
-        map.insert((start, len), shadow.clone());
+        admit(&mut map, &shadow);
         return Some(shadow);
     }
     let host = host()?;
-    let (buffer, data) = shared(host, len)?;
+    // A released cell window of this size is reused from the slot pool
+    // rather than allocating a new host buffer.
+    let pooled = slot_pool_take(len);
+    let from_pool = pooled.is_some();
+    let (buffer, data) = match pooled {
+        Some(slot) => (slot.buffer, slot.data),
+        None => shared(host, len)?,
+    };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
@@ -6000,19 +6312,33 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     tracing::debug!(
         start = format_args!("{start:#x}"),
         len,
+        pooled = from_pool,
         "loose memory copied to the host"
     );
     let mut shadow = Shadow::new(buffer, data, gpu, start, len, len);
     shadow.window = true;
+    shadow.parent = parent;
     shadow.card = card;
     let shadow = Arc::new(shadow);
     stats::materialised(len);
+    if from_pool {
+        stats::slot_reused(len);
+    }
+    if len > grid {
+        stats::span(len);
+    }
     if shadow.card.is_some() {
         CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
     }
     note(&shadow);
-    map.insert((start, len), shadow.clone());
+    admit(&mut map, &shadow);
     Some(shadow)
+}
+
+/// (Tests) [`loose_in`] for title memory outside any buffer.
+#[cfg(test)]
+fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+    loose_in(None, address, end, unsized_ask, any)
 }
 
 /// Copies of single buffer views' own bytes ([`exact`]), by (start,
@@ -6256,8 +6582,9 @@ mod whole_copy_tests {
 
     /// A large title buffer served as windows has no whole copy: the range
     /// asked is a window of it on the grid, the same ask finds the same
-    /// window. An ask without a length (a root view) promotes the buffer to
-    /// one whole copy, after which a view of it (`find_view`) gets that copy.
+    /// window. An ask without a length (a root view) stays in its 4 MiB cell
+    /// and never copies the buffer whole; a view of it (`find_view`) gets a
+    /// window of the range it reads.
     #[test]
     fn a_buffer_served_as_windows_copies_only_the_ranges_asked() {
         if host().is_none() {
@@ -6278,28 +6605,26 @@ mod whole_copy_tests {
         assert!(Arc::ptr_eq(&one, &again));
         assert!(peek(ask, 0x1000).is_some_and(|w| w.window), "the window made, not a whole copy");
         assert!(peek(start + (40u64 << 20), 0x1000).is_none(), "no window made there");
-        // An ask without a length (a root view) reads from its address to
-        // the buffer's end: the buffer is promoted to one whole copy, and
-        // its window leaves the table (holders keep theirs).
+        // An ask without a length (a root view) stays in its 4 MiB cell:
+        // the buffer is not copied whole, and the window reaches only to
+        // the end of the cell.
         let root_at = start + (40u64 << 20);
-        let root = find(root_at, 1).expect("a whole copy");
-        assert!(!root.window && !root.in_place(), "promoted to a whole copy");
-        assert_eq!(root.span(), (start, len));
-        assert!(
-            peek(ask, 0x1000).is_some_and(|w| Arc::ptr_eq(&w, &root)),
-            "the whole copy answers sized asks too"
-        );
-        // A view reads the buffer's whole copy, as `find` did.
+        let root = find(root_at, 1).expect("a window");
+        assert!(root.window && !root.in_place(), "a bounded window, not a whole copy");
+        assert_eq!(root.span(), (root_at & !(WINDOW - 1), WINDOW));
+        assert!(root.left(root_at) <= WINDOW, "the view reaches the cell's end at most");
+        // A view of the buffer reads a window of the range it reads, cut to
+        // the buffer: a cell window for a short view, or a span for a view
+        // across window lines.
         let view_at = start + (30u64 << 20);
-        let view = find_view(start, len, view_at, 0x2000).expect("the buffer's copy");
-        assert!(!view.window && Arc::ptr_eq(&view, &root));
-        // A view of the buffer with only part of it in the buffer, or none,
-        // gets the buffer's whole copy as `find` did (left to
-        // `buffer_view_ok`).
-        let past = find_view(start, len, start + len + 0x1000, 0x100).expect("the buffer's copy");
-        assert!(Arc::ptr_eq(&past, &root));
-        let end = find_view(start, len, start + len - 0x10, 0x100).expect("the buffer's copy");
-        assert!(Arc::ptr_eq(&end, &root));
+        let view = find_view(start, len, view_at, 0x2000).expect("a window for the view");
+        assert!(view.window);
+        assert_eq!(view.span(), (view_at & !(WINDOW - 1), WINDOW));
+        // A view starting past the buffer gets none; one ending a little
+        // past it gets a window of what lies in the buffer.
+        assert!(find_view(start, len, start + len + 0x1000, 0x100).is_none());
+        let end = find_view(start, len, start + len - 0x10, 0x100).expect("a window");
+        assert!(end.window);
         unregister(RESOURCE, start);
     }
 
@@ -6383,6 +6708,19 @@ mod shadow_memory_tests {
             invalidated_bytes: 4 << 20,
             released_bytes: 1 << 20,
             alloc_failed: 1,
+            window_asks: 11,
+            cross_window: 2,
+            spans: 1,
+            span_bytes: 8 << 20,
+            cell_hits: 3,
+            cell_misses: 1,
+            asked_bytes: 6 << 20,
+            copied_bytes: 12 << 20,
+            slots_reused: 2,
+            slot_bytes: 8 << 20,
+            pooled: 1,
+            pooled_bytes: 4 << 20,
+            active_windows: 7,
             logical_bytes: 4608 << 20,
             range_logical_bytes: 4096 << 20,
             live_copies: 5,
@@ -6398,6 +6736,10 @@ mod shadow_memory_tests {
             "1024 KiB released",
             "1 allocation failures",
             "live shadow buffers 5 (17408 KiB allocated, not resident)",
+            "11 requests asked 6144 KiB, 2 cross-window (1 spans, 8192 KiB contiguous), 3 cell hits, 1 cell misses",
+            "12288 KiB copied from title memory",
+            "7 active windows cached in the table",
+            "2 slot buffers reused (8192 KiB), 4096 KiB pooled in 1 buffers",
         ] {
             assert!(line.contains(part), "missing {part:?} in {line:?}");
         }
@@ -6448,12 +6790,12 @@ mod shadow_memory_tests {
         drop((range, view));
     }
 
-    /// A root view (an ask without a length) reads to the buffer's end: a
-    /// range-served buffer asked that way becomes one whole copy, and its
-    /// windows leave the table (the Wine title run showed one tail window
-    /// per root address cost 6x the buffer).
+    /// A root view (an ask without a length) on a range-served buffer is
+    /// bounded to the ask's 4 MiB cell: the buffer stays served by ranges
+    /// (no whole copy), each cell gets its own window once, and the view's
+    /// reach (`left`) is the cell's end, not the buffer's.
     #[test]
-    fn a_root_view_promotes_a_range_served_buffer_to_a_whole_copy() {
+    fn root_views_stay_in_their_cell_and_never_copy_the_buffer_whole() {
         if host().is_none() || whole_buffers() {
             return;
         }
@@ -6461,23 +6803,369 @@ mod shadow_memory_tests {
         let len = 64u64 << 20;
         const RES: usize = 0x4c8f_2106;
         register(RES, start, len);
-        let window = find(start + (8u64 << 20), 0x1000).expect("a window");
-        assert!(window.window);
-        assert!(peek(start + (8u64 << 20), 0x1000).is_some_and(|w| Arc::ptr_eq(&w, &window)));
-        let whole = find(start + (12u64 << 20), 1).expect("a whole copy");
-        assert!(!whole.window && !whole.in_place(), "promoted to a whole copy");
-        assert_eq!(whole.span(), (start, len));
+        let _ = stats::take();
+        let root_a = find(start + (8u64 << 20) + 0x40, 1).expect("a window");
+        assert!(root_a.window && !root_a.in_place(), "a bounded window, not a whole copy");
+        assert_eq!(root_a.span(), (start + (8u64 << 20), WINDOW), "the ask's 4 MiB cell");
+        assert_eq!(root_a.left(start + (8u64 << 20) + 0x40), WINDOW - 0x40, "the view is bounded to the cell");
+        assert_eq!(root_a.parent(), Some((RES, start)));
         assert!(
-            peek(start + (8u64 << 20), 0x1000).is_some_and(|w| Arc::ptr_eq(&w, &whole)),
-            "the window leaves the table; the whole copy answers"
+            Arc::ptr_eq(&root_a, &find(start + (8u64 << 20) + 0x100, 1).expect("same cell")),
+            "a root view in the same cell reuses the cell window"
         );
         assert!(Arc::ptr_eq(
-            &whole,
-            &find(start + (40u64 << 20), 0x1000).expect("the whole copy answers sized asks too")
+            &root_a,
+            &find(start + (8u64 << 20) + 0x200, 0x1000).expect("a sized ask in the cell takes the same window")
         ));
-        drop(window);
+        let root_b = find(start + (40u64 << 20) + 0x80, 1).expect("another cell");
+        assert!(root_b.window);
+        assert_eq!(root_b.span(), (start + (40u64 << 20), WINDOW));
+        assert!(!Arc::ptr_eq(&root_a, &root_b));
+        let s = stats::take();
+        assert_eq!(s.whole_made, 0, "no whole copy of the 64 MiB buffer");
+        assert_eq!(s.spans, 0, "root views make no span: each cell is one 4 MiB window");
+        {
+            let map = buffers_read();
+            assert!(
+                map.get(&(start, RES)).is_some_and(|e| e.windows && e.shadow.is_none()),
+                "the buffer is still served by ranges"
+            );
+        }
         unregister(RES, start);
-        assert!(peek(start + (12u64 << 20), 1).is_none());
+        assert!(peek(start + (8u64 << 20) + 0x40, 1).is_none());
+        drop((root_a, root_b));
+        crate::host::retire_all();
+        slot_pool_clear();
+    }
+
+    /// Private title memory (VirtualAlloc) of `len` bytes with a known pattern.
+    fn title_memory(len: usize, seed: u8) -> usize {
+        use windows_sys::Win32::System::Memory as mem;
+        // SAFETY: a fresh allocation of our own.
+        let at = unsafe {
+            mem::VirtualAlloc(std::ptr::null(), len, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE)
+        } as usize;
+        assert!(at != 0, "VirtualAlloc of {len:#x} bytes failed");
+        // SAFETY: the allocation holds `len` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, len) };
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(13).wrapping_add(seed);
+        }
+        at
+    }
+
+    /// Frees memory from [`title_memory`] once nothing reads it.
+    fn free_memory(at: usize) {
+        use windows_sys::Win32::System::Memory as mem;
+        // SAFETY: the allocation from `title_memory`; no shadow holds it.
+        unsafe {
+            mem::VirtualFree(at as *mut _, 0, mem::MEM_RELEASE);
+        }
+    }
+
+    /// An unaligned ask of odd length and a partly overlapping ask in the
+    /// same cell share the one 4 MiB cell window, and its bytes are the
+    /// title's bytes.
+    #[test]
+    fn unaligned_and_partial_window_requests_reuse_the_cell_window() {
+        if host().is_none() || whole_buffers() {
+            return;
+        }
+        let len = 20usize << 20;
+        let mem = title_memory(len, 5);
+        let start = mem as u64;
+        const RES: usize = 0x4c8f_2108;
+        register(RES, start, len as u64);
+        let _ = stats::take();
+        let ask = start + 0x1123;
+        let bytes = 0x777u64;
+        let first = find(ask, bytes).expect("a window");
+        assert!(first.window && !first.in_place());
+        let cell = ask & !(WINDOW - 1);
+        assert_eq!(first.span(), (cell, WINDOW), "one 4 MiB cell window for a partial ask");
+        assert_eq!(first.parent(), Some((RES, start)));
+        let copied = first.update(ask as usize, bytes as usize);
+        assert!(copied >= bytes as usize);
+        let off = (ask - first.start) as usize;
+        // SAFETY: inside the window's host buffer and the title allocation.
+        let got = unsafe { std::slice::from_raw_parts(first.data.add(off), bytes as usize) };
+        let want = unsafe { std::slice::from_raw_parts(ask as *const u8, bytes as usize) };
+        assert_eq!(got, want, "the unaligned partial ask holds the title's bytes");
+        let second = find(ask + 0x400, 0x600).expect("the same window");
+        assert!(Arc::ptr_eq(&first, &second), "a partly overlapping ask reuses the window");
+        assert!(second.update((ask + 0x400) as usize, 0x600) > 0);
+        let (lo, hi) = first.asked_range().expect("asked");
+        assert!(lo <= ask && hi >= ask + 0xA00);
+        let s = stats::take();
+        assert_eq!(s.spans, 0);
+        assert_eq!(s.cross_window, 0);
+        assert!(s.reused >= 1, "the second ask hit the window");
+        assert_eq!(s.materialised, 1, "one window for both asks");
+        unregister(RES, start);
+        drop((first, second));
+        crate::host::retire_all();
+        slot_pool_clear();
+        free_memory(mem);
+    }
+
+    /// A request across a 4 MiB window line is served by one contiguous span
+    /// of the cells it touches: the cells are counted in order (a cell with
+    /// a cached window already is a hit), the span holds the whole ask and
+    /// its bytes across the line are the title's bytes; later asks inside
+    /// the span reuse it, under a lock shared with other threads.
+    #[test]
+    fn cross_window_requests_use_each_cell_and_reuse_their_span() {
+        if host().is_none() || whole_buffers() {
+            return;
+        }
+        let len = 24usize << 20;
+        let mem = title_memory(len, 9);
+        let start = mem as u64;
+        const RES: usize = 0x4c8f_2109;
+        register(RES, start, len as u64);
+        let cell0 = (start + (8u64 << 20)) & !(WINDOW - 1);
+        let boundary = cell0 + WINDOW;
+        let early = find(cell0 + 0x1000, 0x1000).expect("a cell window");
+        assert!(early.window && early.len == WINDOW);
+        let _ = stats::take();
+        let ask = boundary - (1u64 << 20) + 0x123;
+        let bytes = (3u64 << 20) + 0x400;
+        let span = find(ask, bytes).expect("a span");
+        assert!(span.window && !span.in_place());
+        assert_eq!(span.span(), (cell0, 2 * WINDOW), "a contiguous span of the two cells touched");
+        assert_ne!(span.span(), (start, len as u64), "not a copy of the buffer");
+        assert!(span.left(ask) >= bytes, "the span holds the whole cross-window ask");
+        let copied = span.update(ask as usize, bytes as usize);
+        assert!(copied >= bytes as usize);
+        let off = (ask - span.start) as usize;
+        // SAFETY: inside the span's host buffer and the title allocation.
+        let got = unsafe { std::slice::from_raw_parts(span.data.add(off), bytes as usize) };
+        let want = unsafe { std::slice::from_raw_parts(ask as *const u8, bytes as usize) };
+        assert_eq!(got, want, "bytes across the window line match title memory");
+        let inside = find(boundary + 0x2000, 0x1000).expect("the span");
+        assert!(Arc::ptr_eq(&inside, &span), "an ask inside the span reuses it");
+        let s = stats::take();
+        assert_eq!(s.cross_window, 1);
+        assert_eq!(s.spans, 1);
+        assert_eq!(s.span_bytes, 2 * WINDOW);
+        assert_eq!(s.materialised, 1, "only the span was allocated for the cross-window ask");
+        assert_eq!(s.cell_hits, 1, "the early cell window was counted as a hit");
+        assert_eq!(s.cell_misses, 1);
+        assert_eq!(s.invalidated, 1, "the superseded cell window left the table");
+        assert!(early.invalidated(), "the superseded cell window is marked invalidated");
+        assert!(
+            peek(cell0 + 0x1000, 0x1000).is_some_and(|w| Arc::ptr_eq(&w, &span)),
+            "the span answers in that cell now"
+        );
+        let (a, b) = std::thread::scope(|scope| {
+            let t = scope.spawn(|| find(ask, bytes).expect("the span"));
+            (t.join().expect("no panic"), find(ask, bytes).expect("the span"))
+        });
+        assert!(Arc::ptr_eq(&a, &span) && Arc::ptr_eq(&b, &span), "concurrent asks share the span");
+        unregister(RES, start);
+        assert!(peek(ask, bytes).is_none());
+        assert!(span.invalidated());
+        drop((early, span, inside, a, b));
+        crate::host::retire_all();
+        slot_pool_clear();
+        free_memory(mem);
+    }
+
+    /// A root view and cross-line asks over the same cells keep reusing
+    /// their windows: a span supersedes a cell window only when it wholly
+    /// contains it, a root view reuses a cached span over its cell, and two
+    /// spans that share a cell stay cached beside each other, so alternating
+    /// asks never evict and rematerialise a window.
+    #[test]
+    fn root_views_and_spans_reuse_each_other_instead_of_evicting() {
+        if host().is_none() || whole_buffers() {
+            return;
+        }
+        let start = 0x7f00_9000_0000u64;
+        let len = 64u64 << 20;
+        const RES: usize = 0x4c8f_210e;
+        register(RES, start, len);
+        let _ = stats::take();
+        let cell0 = (start + (8u64 << 20)) & !(WINDOW - 1);
+        let boundary = cell0 + WINDOW;
+        let root = find(cell0 + 0x1000, 1).expect("a root view's cell window");
+        assert_eq!(root.span(), (cell0, WINDOW));
+        let span = find(boundary - 0x8000, 0x1_0000).expect("a span across the line");
+        assert_eq!(span.span(), (cell0, 2 * WINDOW));
+        assert!(root.invalidated(), "the span supersedes the cell window it wholly contains");
+        let root2 = find(cell0 + 0x2000, 1).expect("the root view again");
+        assert!(Arc::ptr_eq(&root2, &span), "a root view reuses the cached span over its cell");
+        assert!(
+            peek(cell0 + 0x2000, 1).is_some_and(|w| Arc::ptr_eq(&w, &span)),
+            "peek finds a root ask's covering span"
+        );
+        let sized = find(boundary - 0x4000, 0x8000).expect("a sized ask inside the span");
+        assert!(Arc::ptr_eq(&sized, &span), "a sized ask inside the span reuses it");
+        let span2 = find(boundary + WINDOW - 0x8000, 0x1_0000).expect("a span across the next line");
+        assert_eq!(span2.span(), (boundary, 2 * WINDOW));
+        assert!(!span.invalidated(), "a span the new one only partly overlaps stays cached");
+        assert!(
+            Arc::ptr_eq(&find(boundary - 0x8000, 0x1_0000).expect("the first span again"), &span),
+            "the first span is still reused after the second is made"
+        );
+        assert!(
+            Arc::ptr_eq(&find(boundary + WINDOW - 0x8000, 0x1_0000).expect("the second span again"), &span2),
+            "the second span is still reused"
+        );
+        let s = stats::take();
+        assert_eq!(s.materialised, 3, "only the cell window and the two spans were allocated");
+        assert_eq!(s.spans, 2);
+        assert_eq!(s.span_bytes, 4 * WINDOW);
+        assert_eq!(s.cross_window, 2);
+        assert_eq!(s.invalidated, 1, "only the wholly contained cell window left the table");
+        unregister(RES, start);
+        drop((root, root2, sized, span, span2));
+        crate::host::retire_all();
+        slot_pool_clear();
+    }
+
+    /// Shader-style writes that straddle a window line go back into title
+    /// memory, only their changed dwords do, guard bytes beside them stay as
+    /// they were, and the next read sees the written bytes.
+    #[test]
+    fn writes_across_a_window_line_reach_title_memory_and_reads_see_them() {
+        if host().is_none() || whole_buffers() {
+            return;
+        }
+        let len = 24usize << 20;
+        let mem = title_memory(len, 17);
+        let start = mem as u64;
+        const RES: usize = 0x4c8f_210a;
+        register(RES, start, len as u64);
+        let cell0 = (start + (8u64 << 20)) & !(WINDOW - 1);
+        let boundary = cell0 + WINDOW;
+        let ask = boundary - 0x8000;
+        let bytes = 0x1_0000u64;
+        let span = find(ask, bytes).expect("a span across the window line");
+        assert!(span.window && span.len == 2 * WINDOW);
+        span.update(ask as usize, bytes as usize);
+        let off = (boundary - span.start) as usize; // the window line in the span
+        let n = 0x200usize;
+        let at = (span.start + (off - 0x100) as u64) as usize; // title address of the write
+        // Guard bytes beside the written range in title memory.
+        // SAFETY: inside the title allocation.
+        let guards = unsafe { std::slice::from_raw_parts((at - 0x40) as *const u8, 0x40) }.to_vec();
+        let guards_after = unsafe { std::slice::from_raw_parts((at + n) as *const u8, 0x40) }.to_vec();
+        span.writing(at, n);
+        // The snapshot is taken when a submission's refreshes are done.
+        super::take_snapshots();
+        // Shaders write a range that straddles the window line.
+        let written_bytes: Vec<u8> = (0..n).map(|i| 0xA5u8.wrapping_add(i as u8)).collect();
+        // SAFETY: inside the span's host buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(written_bytes.as_ptr(), span.data.add(off - 0x100), n);
+        }
+        let written = span.copy_back(at, n);
+        assert!(written > 0, "the changed dwords went back");
+        span.copy_back_done(&[(at, at + n)]);
+        // SAFETY: inside the title allocation; the title wrote nothing here.
+        let title = unsafe { std::slice::from_raw_parts(at as *const u8, n) };
+        assert_eq!(title[0x100 - 0x40..0x100 + 0x40], written_bytes[0xC0..0x140], "shader bytes across the line are in title memory");
+        // SAFETY: beside the written range.
+        let before = unsafe { std::slice::from_raw_parts((at - 0x40) as *const u8, 0x40) };
+        let after = unsafe { std::slice::from_raw_parts((at + n) as *const u8, 0x40) };
+        assert_eq!(before, &guards[..], "bytes before the write are untouched");
+        assert_eq!(after, &guards_after[..], "bytes after the write are untouched");
+        let again = find(ask, bytes).expect("the same span");
+        assert!(Arc::ptr_eq(&again, &span));
+        again.update(ask as usize, bytes as usize);
+        // SAFETY: inside the span's host buffer.
+        let now = unsafe { std::slice::from_raw_parts(again.data.add(off - 0x100), n) };
+        assert_eq!(now, &written_bytes[..], "reads after the write hold the shader's bytes");
+        unregister(RES, start);
+        drop((span, again));
+        crate::host::retire_all();
+        slot_pool_clear();
+        free_memory(mem);
+    }
+
+    /// A window belongs to the buffer it was made for; unregistering that
+    /// buffer takes it out of the table and marks it invalidated while a
+    /// holder can still use it, and a new buffer at the same address gets a
+    /// new window, never the freed buffer's.
+    #[test]
+    fn windows_belong_to_their_buffer_and_destroy_with_it() {
+        if host().is_none() || whole_buffers() {
+            return;
+        }
+        let a = 0x7f00_7000_0000u64;
+        let b = 0x7f00_7400_0000u64;
+        let len = 32u64 << 20;
+        const A: usize = 0x4c8f_220b;
+        const B: usize = 0x4c8f_220c;
+        const C: usize = 0x4c8f_220d;
+        register(A, a, len);
+        register(B, b, len);
+        let wa = find(a + (8u64 << 20), 0x1000).expect("a window");
+        let wb = find(b + (12u64 << 20), 0x1000).expect("a window");
+        assert_eq!(wa.parent(), Some((A, a)));
+        assert_eq!(wb.parent(), Some((B, b)));
+        unregister(A, a);
+        assert!(wa.invalidated(), "the window left the table");
+        assert!(peek(a + (8u64 << 20), 0x1000).is_none(), "no new ask gets it");
+        assert!(
+            peek(b + (12u64 << 20), 0x1000).is_some_and(|w| Arc::ptr_eq(&w, &wb)),
+            "the other buffer's window stays"
+        );
+        assert_eq!(wa.span(), (a + (8u64 << 20), WINDOW), "a holder can still use it");
+        register(C, a, len);
+        let wc = find(a + (8u64 << 20), 0x1000).expect("a new window");
+        assert!(!Arc::ptr_eq(&wa, &wc), "a freed buffer's window is never handed out again");
+        assert_eq!(wc.parent(), Some((C, a)));
+        assert!(!wc.invalidated() && wa.invalidated());
+        drop((wa, wb));
+        unregister(C, a);
+        unregister(B, b);
+        drop(wc);
+        crate::host::retire_all();
+        slot_pool_clear();
+    }
+
+    /// A cell window that leaves the table with nothing holding it waits in
+    /// the slot pool: not released to the system, not a live shadow buffer,
+    /// and the next window of the same size takes its host buffer.
+    #[test]
+    fn released_cell_windows_are_reused_from_the_slot_pool() {
+        if host().is_none() || whole_buffers() {
+            return;
+        }
+        crate::host::retire_all();
+        slot_pool_clear();
+        let a = 0x7f00_8000_0000u64;
+        let b = 0x7f00_8400_0000u64;
+        let len = 32u64 << 20;
+        const A: usize = 0x4c8f_220e;
+        const B: usize = 0x4c8f_220f;
+        register(A, a, len);
+        let first = find(a + (8u64 << 20), 0x1000).expect("a window");
+        assert!(first.window && first.len == WINDOW);
+        let _ = stats::take();
+        unregister(A, a);
+        drop(first);
+        crate::host::retire_all();
+        let pooled = stats::take();
+        assert_eq!(pooled.slots_reused, 0);
+        assert!(pooled.pooled >= 1, "the released 4 MiB window waits in the slot pool");
+        assert!(pooled.pooled_bytes >= WINDOW);
+        assert_eq!(pooled.released_bytes, 0, "a pooled window is not released to the system yet");
+        assert_eq!(pooled.live_allocated, 0, "it is not a live shadow buffer");
+        register(B, b, len);
+        let second = find(b + (12u64 << 20), 0x1000).expect("a window");
+        let s = stats::take();
+        assert_eq!(s.slots_reused, 1, "the pooled slot buffer was reused");
+        assert_eq!(s.slot_bytes, WINDOW);
+        assert_eq!(s.materialised, 1);
+        assert_eq!(s.live_allocated, WINDOW);
+        assert!(second.window && second.len == WINDOW);
+        unregister(B, b);
+        drop(second);
+        crate::host::retire_all();
+        slot_pool_clear();
     }
 
     /// A window of a range-served buffer is refreshed from the title's own
@@ -6707,12 +7395,15 @@ mod shadow_memory_tests {
         crate::host::retire_all();
         let after = stats::take();
         println!(
-            "  after unregister: {still} windows still in the table, {} invalidated ({} KiB); after unregister and drop: {} KiB queued, {} KiB released, {} KiB still allocated",
+            "  after unregister: {still} windows still in the table, {} invalidated ({} KiB); after unregister and drop: {} KiB queued, {} KiB released, {} KiB still allocated (live), {} KiB pooled in {} slot buffers; {} KiB copied from title memory in all",
             inv.invalidated,
             inv.invalidated_bytes >> 10,
             queued.released_bytes >> 10,
             after.released_bytes >> 10,
-            after.live_allocated >> 10
+            after.live_allocated >> 10,
+            after.pooled_bytes >> 10,
+            after.pooled,
+            s1.copied_bytes + s2.copied_bytes >> 10
         );
     }
 }

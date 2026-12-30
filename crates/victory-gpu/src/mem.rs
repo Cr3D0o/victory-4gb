@@ -165,6 +165,15 @@ impl Pressure {
         }
     }
 
+    /// The next more conservative state (CRITICAL stays CRITICAL).
+    pub(crate) fn more(self) -> Pressure {
+        match self {
+            Pressure::Normal => Pressure::Elevated,
+            Pressure::Elevated => Pressure::High,
+            Pressure::High | Pressure::Critical => Pressure::Critical,
+        }
+    }
+
     /// Use, in percent, at which this state is entered.
     fn entry(self, marks: Marks) -> u64 {
         match self {
@@ -562,10 +571,30 @@ pub(crate) fn recent_events() -> Vec<Event> {
 // Policies by state
 // ---------------------------------------------------------------------------
 
+/// The most one `ExecuteCommandLists` call of a submission may hold in a
+/// pressure state (Part 7): lists, commands, resource references and an
+/// estimated payload budget in bytes (`commands * 64 + refs * 16`; an
+/// estimate, not measured Metal wired memory).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Submission {
+    /// Title runs per call (0: no run cap).
+    pub(crate) runs: u64,
+    /// Command lists per call (a run's prelude counts as one list; 0: no
+    /// cap).
+    pub(crate) lists: u64,
+    /// Recorded commands per call (0: no cap).
+    pub(crate) commands: u64,
+    /// Resource references per call (0: no cap).
+    pub(crate) refs: u64,
+    /// Estimated payload bytes per call (0: no cap).
+    pub(crate) payload: u64,
+}
+
 /// The decisions a pressure state changes. Every field is read by real
 /// code: `whole_copy_least` by `shadow::copies_whole`, `slot_pool_most` by
 /// the slot pool, `evict_after_ms`/`evict_most` by the pressure sweep,
-/// `trim_pools` by the sweep, and the admission classes by [`Book::try_take`].
+/// `trim_pools` by the sweep, the admission classes by [`Book::try_take`],
+/// and `submission` by [`crate::submit::limits`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Policy {
     /// The smallest title buffer copied whole; smaller ones keep a whole
@@ -581,9 +610,11 @@ pub(crate) struct Policy {
     pub(crate) evict_most: usize,
     /// Drop all empty texture and staging pool blocks on each sweep.
     pub(crate) trim_pools: bool,
+    /// Command-submission sizing for this state (Part 7).
+    pub(crate) submission: Submission,
 }
 
-fn policy_for(state: Pressure) -> Policy {
+pub(crate) fn policy_for(state: Pressure) -> Policy {
     match state {
         Pressure::Normal => Policy {
             whole_copy_least: 16 * MIB,
@@ -591,6 +622,13 @@ fn policy_for(state: Pressure) -> Policy {
             evict_after_ms: None,
             evict_most: 0,
             trim_pools: false,
+            submission: Submission {
+                runs: 0,
+                lists: 16,
+                commands: 4096,
+                refs: 1024,
+                payload: 256 * 1024,
+            },
         },
         Pressure::Elevated => Policy {
             whole_copy_least: 8 * MIB,
@@ -598,6 +636,13 @@ fn policy_for(state: Pressure) -> Policy {
             evict_after_ms: Some(8_000),
             evict_most: 8,
             trim_pools: false,
+            submission: Submission {
+                runs: 0,
+                lists: 8,
+                commands: 2048,
+                refs: 512,
+                payload: 128 * 1024,
+            },
         },
         Pressure::High => Policy {
             whole_copy_least: 4 * MIB,
@@ -605,6 +650,13 @@ fn policy_for(state: Pressure) -> Policy {
             evict_after_ms: Some(1_500),
             evict_most: 16,
             trim_pools: false,
+            submission: Submission {
+                runs: 0,
+                lists: 4,
+                commands: 1024,
+                refs: 256,
+                payload: 64 * 1024,
+            },
         },
         Pressure::Critical => Policy {
             whole_copy_least: 4 * MIB,
@@ -612,6 +664,13 @@ fn policy_for(state: Pressure) -> Policy {
             evict_after_ms: Some(0),
             evict_most: 32,
             trim_pools: true,
+            submission: Submission {
+                runs: 1,
+                lists: 2,
+                commands: 512,
+                refs: 128,
+                payload: 32 * 1024,
+            },
         },
     }
 }
@@ -1684,6 +1743,21 @@ mod tests {
         assert_eq!(
             [normal, elevated, high, critical].map(|p| p.trim_pools),
             [false, false, false, true]
+        );
+        assert_eq!(
+            [normal, elevated, high, critical].map(|p| (
+                p.submission.runs,
+                p.submission.lists,
+                p.submission.commands,
+                p.submission.refs,
+                p.submission.payload
+            )),
+            [
+                (0, 16, 4096, 1024, 256 * 1024),
+                (0, 8, 2048, 512, 128 * 1024),
+                (0, 4, 1024, 256, 64 * 1024),
+                (1, 2, 512, 128, 32 * 1024),
+            ]
         );
 
         let soft = GIB;

@@ -433,6 +433,185 @@ that stays high for one one-second tick raises the state at once and a fall
 needs five lower ticks. Part 6 adds no command-list splitting, cross-queue
 crash recovery or GPU diagnostics beyond these memory counters.
 
+### Adaptive command submission (Part 7)
+
+A submission is prepared under the host's one submission lock, its runs are
+put on a flat list array (each run is an optional prelude list followed by
+its own list), the array is cut into parts, and each part goes to the host
+queue with `ExecuteCommandLists`. One `Signal` on the host fence follows the
+last part; the synchronous path then registers the fence event and waits;
+the late path (`execute_late`/`execute_parts` → `Sent`/flight) returns
+without waiting and is settled later on the existing fence. D3DMetal makes a
+Metal 4 commit of each `ExecuteCommandLists` call, and the wired memory a
+commit needs grows with what that call holds.
+
+**Sizing policy.** `mem.rs::Policy` has a `submission` field per pressure
+state with limits for title runs, command lists, commands, resource
+references and estimated payload bytes (0 means no limit):
+
+| Pressure | Runs | Lists | Commands | Refs | Estimated payload |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| NORMAL | 0 | 16 | 4096 | 1024 | 256 KiB |
+| ELEVATED | 0 | 8 | 2048 | 512 | 128 KiB |
+| HIGH | 0 | 4 | 1024 | 256 | 64 KiB |
+| CRITICAL | 1 | 2 | 512 | 128 | 32 KiB |
+
+Estimated payload is `commands × 64 B + refs × 16 B`. The payload cap is the
+primary budget and binds before the command and reference caps when
+references push the estimate over it (for example NORMAL's 4096 commands +
+1024 refs estimate 272 KiB, above its 256 KiB cap); a test checks this.
+These constants are sizing estimates for Metal command preparation, not
+measured descriptor sizes; the estimate is never reported as measured wired
+memory. Commands are the recorded
+draw/dispatch/copy/clear/resolve/barrier/indirect count already
+kept by `HostList::commands()`. Resource references come from
+`HostList::resource_refs()`: deferred copies, uploads, plane uploads, kept
+host objects, textures, writes, read-backs, texture backs, texture states,
+twins and a made prelude; they are a structural count, not every descriptor
+a command binds, and large copy/upload byte sizes are not included in the
+estimate. If two or more earlier submissions are outstanding (four:
+two states) or Part 6 has an allocation reservation outstanding, sizing
+steps one pressure state more conservative. Environment overrides are
+`VICTORY_SUBMIT_RUNS`, `VICTORY_SUBMIT_LISTS`, `VICTORY_SUBMIT_COMMANDS`,
+`VICTORY_SUBMIT_REFS` and `VICTORY_SUBMIT_PAYLOAD_KB` (0 = no limit for that
+field); `VICTORY_SUBMIT_ADAPTIVE=0` restores the static Part 5 policy of 16
+lists and 4096 commands with no run/ref/payload cap.
+
+**Splitting algorithm.** `submit::plan` walks the runs in recorded order and
+accumulates a part. A part ends before a run when the title's own cut
+(`parts`) says so or when adding the run would exceed any limit. Cuts only
+start at existing list indices, so command order and resource barriers are
+unchanged. A two-list run (its prelude followed by its own list) that alone
+exceeds a limit is cut between the prelude and the list: the prelude's
+transitions stay in their own earlier part and its own list follows in the
+next part. Any other oversized run, including every single closed command
+list, is an atomic part of its own and is counted as an oversized atomic
+run; `Host::submit` never splits inside a closed command list. Small
+submissions fit all limits and produce an empty cut list, so no extra call
+is made. Empty parts issue no `ExecuteCommandLists` call. The single fence
+`Signal` after all parts is unchanged, so every accepted submission has one
+completion value and the existing fence/event wait.
+
+**Queue, fence and lifetime guarantees.** All parts are sent on the same
+queue in order before the one `Signal`; no signal is inserted between parts
+and no list is reordered. Dependent queues, title fences and waits keep
+their existing D3D12 ordering. Command lists, resources, uploads, indirect
+argument buffers and argument pools stay owned by the same `HostList`,
+`Detached` and `Flight` values until the single fence completes and the
+existing `settle`/`bury` path releases them; Part 6's memory reclamation
+continues to use the existing submission watermark and never sees a split
+part as a separate completion. Under CRITICAL pressure a late submission
+drains prior flights through `settle(WHY_MOST)` before preparing, so at most
+that one flight is prepared while memory is critical; the drain is counted
+as deferred. Title command submissions are essential and are not rejected;
+nonessential allocations are refused by Part 6 admission as before.
+
+**Failure handling.** In the synchronous and timed-diagnostics paths a
+failed `Signal`, `SetEventOnCompletion` or `WaitForSingleObject` now calls
+`host::fail` with the error instead of warning and continuing without a
+waited fence; `settle` likewise fails if its event registration or wait
+fails, instead of proceeding to copy-back and bury. Failure and fence
+counters are updated before the fatal call. `ExecuteCommandLists` returns no
+error in D3D12; a device removed after a wait is still reported by the
+existing device-removal check. Full fence-failure recovery and cross-queue
+crash recovery are Parts 8–9 and are not implemented here.
+
+**Diagnostics.** `submit::line` runs once a second from the frame meter when
+any submission counter changed and reports: requests (empty), original lists,
+commands, refs and estimated payload (labelled an estimate, not measured
+wired memory), maximum original request, parts, split requests, extra parts,
+maximum and mean per-part lists/commands/refs/estimated payload, oversized
+atomic runs, empty parts, preparation mean/max, measured `ExecuteCommandLists`
+commit mean/max (on D3DMetal this includes the Metal commit made inside the
+call), GPU wait mean/max, failures (fence), deferred, outstanding
+(`STARTED − FINISHED`), fence signalled/completed/failed, pressure, current
+limits and requests by pressure. The existing `a submission of …` log keeps
+its prefix and adds runs, refs, estimated payload KiB, pressure and oversized
+count; it is throttled to the first 16, every 256th and new command maxima.
+
+**Measurements (Wine, Apple M3, ignored `submit::tests::measure_submission_splitting`).**
+The benchmark records 32 host lists, each with one real 4-byte copy and 100
+counted commands added only to exercise sizing, waits for a warm-up run, then
+reruns each policy limit set:
+
+| Policy | Parts | Max lists | Max commands | Max estimated payload | Total commit µs | Total wait µs | Wall µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original static (16/4096) | 2 | 16 | 1600 | 100.0 KiB | 5.9 | 456.7 | 510 |
+| Adaptive NORMAL | 2 | 16 | 1600 | 100.0 KiB | 6.4 | 449.5 | 483 |
+| Adaptive ELEVATED | 4 | 8 | 800 | 50.0 KiB | 6.0 | 469.6 | 499 |
+| Adaptive HIGH | 8 | 4 | 400 | 25.0 KiB | 13.1 | 627.1 | 695 |
+| Adaptive CRITICAL | 32 | 1 | 100 | 6.2 KiB | 32.6 | 3095.8 | 3223 |
+
+The original static row runs the legacy 16-list/4096-command limits through
+the same current code path with test limits forced; a separately built old
+binary was not benchmarked (the old cut algorithm differed only in limits
+and fields). Planning took about 263 ns for a 32-run request and creating 32
+host lists took about 29 µs each. The tiny GPU work makes latency
+measurements vary run to run; CRITICAL's 32 calls cost about 2.7 ms extra
+wall time in this run, showing the commit-overhead trade-off of one-run
+calls. Peak process and Metal wired memory are not measurable through
+D3D12/D3DMetal, so peak wired usage is not claimed. A synthetic plan built
+from the six observed Part 5 baseline submission sizes (with an estimated 64
+refs each) produced 8/9/9/9 parts for NORMAL/ELEVATED/HIGH/CRITICAL, with
+3/4/6/6 oversized atomic runs and a 22,656-command maximum part in every
+state: a single closed command list cannot be split at submission time.
+
+**Tests.** 20 planner/policy unit tests and one device test pass under Wine
+(the device test forces one-list parts and checks planner parts plus actual
+`ExecuteCommandLists` call counts, later-list copy order, fence completion,
+an empty submission making no call, list reuse after completion, and two
+actual calls for two runs under real CRITICAL pressure without forced
+limits).
+Existing suites passing: `host::submit_tests` (7), `mem::tests::` (8 passed,
+1 ignored), `queue::tests::` (5), `fence::tests::` (2), `indirect::tests::host_*`
+(9 passed, 1 pre-existing ignored), indirect stats (1), `host::late_tests::`
+(4), `host::relay_tests::` (4), `shadow::` (55 passed, 2 ignored),
+`list::tests::` (2), `host::tests::` excluding unrelated descriptor tests
+(13); clippy reports 0 warnings. Two untouched `descriptor::host::tests`
+cases fail on Wine with a view-cache assertion (`left: None, right: None`),
+unrelated to submission.
+
+**GTA VI direct-launch integration (Wine, Apple M3, 8 GB).** The final
+240 s run timed out on the startup screen at 30.0 fps and 13 draws/frame
+(0 dropped) and did not reach Prestream, a scene change or a playable
+world. It had 17 pressure transitions (9 rises, 8 falls, ELEVATED and
+CRITICAL; final ELEVATED), accounted host 829 MB, GPU 448 MB, system card
+in use 1,802 MB, reclaimed 1,152 MB in 11 passes, 8/8 admissions and 0
+evictions. Submission totals were 26,836 requests, 53,269 lists, 148,156
+commands, 412,093 refs, 39,337 parts, 6,667 split requests, 8 oversized
+atomic runs, 9,236 deferred late submissions, 26,835 completed fences (one
+last flight was in the air when the timeout killed the process) and 0
+failures. Maxima per window: request 5 lists/757 commands/669 refs/56.2 KiB
+estimated, part 5 lists/756 commands/666 refs/56.1 KiB estimated, prep
+31.6 ms, `ExecuteCommandLists` commit 3.6 ms, GPU wait 119.2 ms. Requests by
+pressure were NORMAL 4, ELEVATED 14,506, HIGH 0, CRITICAL 12,326. An
+earlier run of the same submission behaviour reached 2,855 frames, 2.0 fps
+and 267 host pipelines, then Metal 4 queue completion reported 20
+`Insufficient Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory)` errors
+and the title crashed with unhandled 0xc0000005 after about 3 minutes, with
+accounted host 2,025 MB (host textures 1,913 MB, shadow 48 MB, staging
+64 MB), GPU texture pool 1,472 MB, RAM short 738 MB and card use 57 % of
+budget. That run recorded 117 oversized atomic runs and a largest atomic
+part of 23,397 commands, 19,306 refs and 1,764.0 KiB estimated payload
+(CRITICAL limit 32 KiB): a single closed command list is still indivisible
+at submission time. Neither run logged `IOGPUCommandDescriptor` or
+`required > max`. Splitting did not fix world loading; the remaining
+blockers are the atomic closed command list (recording-time splitting is
+not implemented) and the Metal queue OutOfMemory under host-texture and
+texture-pool memory exhaustion. Peak Metal wired memory is not measurable.
+
+**Known limits.** Splitting inside one closed command list is not possible
+without recording-time splitting, so an individual list larger than the
+device's Metal preparation limit can still produce
+`IOGPUCommandDescriptor::prepare required > max`. Resource references are
+counted as entries; large copy/upload byte sizes are not part of the
+estimated payload. Peak wired memory is not measurable; estimated payload
+is an estimate only. Policy thresholds come from the Part 5 baseline
+submission sizes and the benchmarked commit/wait overhead, not from measured
+Metal descriptor memory (not exposed by D3DMetal). Recovery beyond fatal
+error propagation and the existing device-removal report belongs to Parts
+8–9.
+
 ## Shaders
 
 `victory_shader::ir::build` turns a native program into SSA, one

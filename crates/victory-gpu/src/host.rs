@@ -637,32 +637,9 @@ pub(crate) fn trail(what: impl FnOnce() -> String) {
     trail.push_back(entry);
 }
 
-/// The most command lists and the most commands one `ExecuteCommandLists`
-/// call of a submission holds (`VICTORY_SUBMIT_LISTS`, default 16;
-/// `VICTORY_SUBMIT_COMMANDS`, default 4096); 0 for neither (the whole
-/// submission in one call). A submission larger than that goes to its queue
-/// in parts ([`Host::submit`], [`submit_cuts`]): the host makes a Metal 4
-/// commit of each call (D3DMetal), and a commit's wired memory grows with
-/// what it holds.
-fn submit_limits() -> (usize, u64) {
-    static LIMITS: OnceLock<(usize, u64)> = OnceLock::new();
-    *LIMITS.get_or_init(|| {
-        let of = |name: &str, default: u64| {
-            std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default)
-        };
-        let most_lists = of("VICTORY_SUBMIT_LISTS", 16).min(usize::MAX as u64) as usize;
-        (most_lists, of("VICTORY_SUBMIT_COMMANDS", 4096))
-    })
-}
-
-/// Where the parts of a submission's command list array after the first
-/// start ([`Host::submit`]). `bounds`: run indices before which a part must
-/// start (the title's own cuts, `parts`); `firsts`: the index in the
-/// submission's lists where each run's lists start; `counts`: how many lists
-/// each run has there (its prelude, if any, and its own); `commands`: the
-/// commands recorded into each run. A part also ends at a run's end once it
-/// holds `most_lists` lists or `most_commands` commands (0: no limit); a run
-/// larger than a limit is a part of its own. Empty when one call takes all.
+/// Test adapter for the existing submission tests: delegates to the Part 7
+/// planner with the old list/command limits and no reference or payload cap.
+#[cfg(test)]
 fn submit_cuts(
     bounds: &[usize],
     firsts: &[usize],
@@ -671,54 +648,19 @@ fn submit_cuts(
     most_lists: usize,
     most_commands: u64,
 ) -> Vec<usize> {
-    let mut cuts = Vec::new();
-    let (mut lists, mut cmds) = (0usize, 0u64);
-    let mut holds = false;
-    for i in 0..firsts.len() {
-        let bound = i > 0 && bounds.contains(&i);
-        let over = holds
-            && ((most_lists > 0 && lists + counts[i] > most_lists)
-                || (most_commands > 0 && cmds + commands[i] > most_commands));
-        if i > 0 && (bound || over) {
-            cuts.push(firsts[i]);
-            lists = 0;
-            cmds = 0;
-        }
-        lists += counts[i];
-        cmds += commands[i];
-        holds = true;
-    }
-    // Lists ahead of the first run (diagnostics) go in the part before it.
-    if bounds.first() == Some(&0) && firsts.first().is_some_and(|&first| first > 0) {
-        cuts.insert(0, firsts[0]);
-    }
-    cuts
-}
-
-/// Logs the size of a submission that goes to the queue in more than one
-/// `ExecuteCommandLists` call, or is large (8 lists or 1024 commands)
-/// ([`Host::submit`]): its lists, the commands recorded into its runs' host
-/// lists, and its parts. The first 16 such submissions are logged, then
-/// every 256th, and any that is larger than all before it: a world load's
-/// own is logged as it grows, however late it comes.
-fn log_submission(runs: usize, lists: usize, commands: u64, parts: usize) {
-    if parts <= 1 && lists < 8 && commands < 1024 {
-        return;
-    }
-    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    static BEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seen = SEEN.fetch_add(1, Ordering::Relaxed);
-    let was = BEST.fetch_max(commands, Ordering::Relaxed);
-    if seen >= 16 && !seen.is_multiple_of(256) && commands <= was {
-        return;
-    }
-    tracing::info!(
-        lists,
-        commands,
-        runs,
-        parts,
-        "a submission of {lists} lists and {commands} commands in {parts} ExecuteCommandLists calls"
-    );
+    let sizes: Vec<crate::submit::RunSize> = counts
+        .iter()
+        .zip(commands)
+        .map(|(&count, &commands)| crate::submit::RunSize::new(count, commands, 0))
+        .collect();
+    let limits = crate::submit::Limits {
+        runs: 0,
+        lists: most_lists as u64,
+        commands: most_commands,
+        refs: 0,
+        payload: 0,
+    };
+    crate::submit::plan(bounds, firsts, &sizes, &limits).cuts
 }
 
 #[cfg(test)]
@@ -4021,12 +3963,15 @@ fn relay_worker() {
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
                 // SAFETY: the host's fence and this thread's event.
+                let wait_started = std::time::Instant::now();
                 let waited = unsafe {
                     host.fence.SetEventOnCompletion(target, event).map(|()| {
                         WaitForSingleObject(event, INFINITE);
                     })
                 };
+                crate::submit::note_wait(wait_started.elapsed().as_nanos() as u64);
                 if waited.is_err() {
+                    crate::submit::note_failure();
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -5504,6 +5449,7 @@ impl Host {
             if !flights.is_empty() {
                 // SAFETY: a plain query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                    crate::submit::note_failure();
                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
                     fail(format_args!(
                         "host GPU device removed after {} submissions sent ahead (VICTORY_RELAY=1) of {} lists{}{}",
@@ -5513,6 +5459,7 @@ impl Host {
                         last_notes(&runs)
                     ));
                 }
+                crate::submit::note_fence_completed(flights.len() as u64);
                 let plans: Vec<(&CardPlan, u64)> = flights.iter().filter_map(|f| Some((f.card.as_ref()?, f.fence))).collect();
                 // (Each byte once: the ranges are joined.)
                 let back = flights.iter().flat_map(|flight| &flight.back).filter(|(shadow, _)| !shadow.carded());
@@ -5964,17 +5911,28 @@ impl Host {
                 // SAFETY: the fence and event are ours, under the
                 // submission lock; `submitted` is the last value signalled.
                 unsafe {
-                    match self.fence.SetEventOnCompletion(*submitted, self.event) {
-                        Ok(()) => {
-                            working(false);
-                            #[cfg(feature = "diagnostics")]
-                            let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
-                            stood(waiting);
-                            working(true);
-                        }
-                        Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
+                    if let Err(e) = self.fence.SetEventOnCompletion(*submitted, self.event) {
+                        crate::submit::note_fence_failed();
+                        fail(format_args!(
+                            "submissions sent ahead could not register their completion event ({e})"
+                        ));
                     }
+                    working(false);
+                    #[cfg(feature = "diagnostics")]
+                    let _card = crate::timeline::card_wait(Some(*submitted));
+                    let wait_started = std::time::Instant::now();
+                    let code = WaitForSingleObject(self.event, INFINITE);
+                    crate::submit::note_wait(wait_started.elapsed().as_nanos() as u64);
+                    if code.0 != 0 {
+                        crate::submit::note_fence_failed();
+                        fail(format_args!(
+                            "waiting for {flights} submissions sent ahead failed ({})",
+                            code.0
+                        ));
+                    }
+                    crate::submit::note_fence_completed(flights as u64);
+                    stood(waiting);
+                    working(true);
                 }
                 let gpu = waiting.elapsed();
                 LATE_STATS[12].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -5986,6 +5944,7 @@ impl Host {
                 });
                 // SAFETY: a plain query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                    crate::submit::note_failure();
                     let runs: Vec<&HostList> = items
                         .iter()
                         .filter_map(|i| match i {
@@ -6148,6 +6107,52 @@ impl Host {
     /// `parts`: the lists of `runs` at which another part begins
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
+    /// Sends one submission's parts to the host queue in order; each call
+    /// is one D3DMetal commit. Empty parts issue no call.
+    unsafe fn send_groups(&self, lists: &[Option<ID3D12CommandList>], cuts: &[usize]) {
+        let mut from = 0;
+        for to in cuts.iter().copied().chain([lists.len()]) {
+            let group = &lists[from..to];
+            if group.is_empty() {
+                crate::submit::note_empty_part();
+            } else {
+                let commit = std::time::Instant::now();
+                unsafe { self.queue.ExecuteCommandLists(group) };
+                crate::submit::note_commit(commit.elapsed().as_nanos() as u64);
+            }
+            from = to;
+        }
+    }
+
+    /// Signals the submission fence, registers the completion event, waits
+    /// for it and times the wait for Part 7 diagnostics. Failure is fatal:
+    /// without a signalled fence and a completed wait the submission's
+    /// resources cannot be released safely.
+    unsafe fn finish_fence(&self, value: u64, waiting: std::time::Instant) {
+        match unsafe { self.queue.Signal(&self.fence, value) } {
+            Ok(()) => crate::submit::note_fence_signalled(1),
+            Err(e) => {
+                crate::submit::note_fence_failed();
+                fail(format_args!("a submission could not be followed by a signal ({e})"));
+            }
+        }
+        if let Err(e) = unsafe { self.fence.SetEventOnCompletion(value, self.event) } {
+            crate::submit::note_fence_failed();
+            fail(format_args!("a submission could not register its completion event ({e})"));
+        }
+        working(false);
+        let wait = std::time::Instant::now();
+        let code = unsafe { WaitForSingleObject(self.event, INFINITE) };
+        crate::submit::note_wait(wait.elapsed().as_nanos() as u64);
+        if code.0 != 0 {
+            crate::submit::note_fence_failed();
+            fail(format_args!("waiting for a submission's fence failed ({})", code.0));
+        }
+        crate::submit::note_fence_completed(1);
+        stood(waiting);
+        working(true);
+    }
+
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
@@ -6159,6 +6164,15 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
         submitting(1, runs.len());
+        // Part 7: under CRITICAL pressure, drain prior late flights before
+        // preparing this one. Title submissions are essential and are not
+        // rejected; deferring them behind prior flights bounds how much
+        // command preparation is outstanding at once.
+        if late && matches!(crate::mem::pressure(), crate::mem::Pressure::Critical) && flying() {
+            self.settle(&mut submitted, WHY_MOST);
+            crate::submit::note_deferred();
+            submitting(1, runs.len());
+        }
         #[cfg(feature = "diagnostics")]
         let ahead = Split::begin();
         #[cfg(feature = "diagnostics")]
@@ -6314,7 +6328,9 @@ impl Host {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
-            counts.push(lists.len() - from);
+            let count = lists.len() - from;
+            debug_assert!(count <= 2, "a run is its prelude (optional) and its own list");
+            counts.push(count);
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -6391,32 +6407,44 @@ impl Host {
             lists.push(Some(behind));
             firsts.iter_mut().for_each(|first| *first += 1);
         }
-        // The submission goes to the queue in parts ([`submit_cuts`]): at the
-        // title's cuts between parts (`parts`, sent ahead) and at run
-        // boundaries where a part holds as many lists or as many commands as
-        // [`submit_limits`] allow, so that each commit the host makes of a
-        // call holds less wired memory. One Signal follows all the parts.
-        let commands: Vec<u64> = runs.iter().map(|l| l.commands()).collect();
-        let (most_lists, most_commands) = submit_limits();
-        let cuts = submit_cuts(&parts, &firsts, &counts, &commands, most_lists, most_commands);
-        let calls = cuts.len() + 1;
-        let total: u64 = commands.iter().sum();
+        // The submission goes to the queue in parts ([`crate::submit::plan`]):
+        // at the title's cuts between parts (`parts`, sent ahead) and at run
+        // boundaries where a part would exceed the pressure-aware limits by
+        // lists, commands, resource references or estimated payload, so that
+        // each commit the host makes of a call holds less wired memory. One
+        // Signal follows all the parts.
+        let sizes: Vec<crate::submit::RunSize> = runs
+            .iter()
+            .zip(&counts)
+            .map(|(&list, &count)| {
+                crate::submit::RunSize::new(count, list.commands(), list.resource_refs())
+            })
+            .collect();
+        let total = sizes
+            .iter()
+            .fold(crate::submit::RunSize::default(), |sum, &size| sum.add(size));
+        let outstanding = STARTED
+            .load(Ordering::Relaxed)
+            .saturating_sub(FINISHED.load(Ordering::Relaxed))
+            .saturating_sub(1);
+        let pressure = crate::mem::pressure();
+        let limits = crate::submit::limits(outstanding);
+        let plan = crate::submit::plan(&parts, &firsts, &sizes, &limits);
         #[cfg(feature = "diagnostics")]
         let timed = timing();
         #[cfg(not(feature = "diagnostics"))]
         let timed = false;
+        let timed_calls = timed.then(|| firsts.len().max(1));
+        crate::submit::note_request(lists.len(), total, &plan, pressure, runs.is_empty(), timed_calls);
         if late || !timed {
-            log_submission(runs.len(), lists.len(), total, calls);
+            crate::submit::log_request(runs.len(), lists.len(), &total, &plan, pressure, timed_calls);
         }
+        let cuts = plan.cuts;
         if late {
             *submitted += 1;
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
-                let mut from = 0;
-                for to in cuts.iter().copied().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
-                }
+                self.send_groups(&lists, &cuts);
                 self.queue.Signal(&self.fence, *submitted)
             };
             awake::sent(&self.device);
@@ -6425,8 +6453,10 @@ impl Host {
             self.card_sent();
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
+                crate::submit::note_fence_failed();
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
+            crate::submit::note_fence_signalled(1);
             #[cfg(feature = "diagnostics")]
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
@@ -6435,7 +6465,9 @@ impl Host {
                 texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
-            SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            let prep = (prepared - started).saturating_sub(settled);
+            SUBMISSION_US[0].fetch_add(prep.as_micros() as u64, Ordering::Relaxed);
+            crate::submit::note_prepare(prep.as_nanos() as u64);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
@@ -6464,23 +6496,17 @@ impl Host {
                 let started = std::time::Instant::now();
                 // SAFETY: closed lists; the fence and event are ours.
                 unsafe {
-                    self.queue.ExecuteCommandLists(group);
-                    self.card_sent();
-                    let waited = self
-                        .queue
-                        .Signal(&self.fence, *submitted)
-                        .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
-                    crate::timeline::sent(sending, *submitted, stamp);
-                    match waited {
-                        Ok(()) => {
-                            working(false);
-                            let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
-                            stood(started);
-                            working(true);
-                        }
-                        Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
+                    if group.is_empty() {
+                        crate::submit::note_empty_part();
+                    } else {
+                        let commit = std::time::Instant::now();
+                        self.queue.ExecuteCommandLists(group);
+                        crate::submit::note_commit(commit.elapsed().as_nanos() as u64);
                     }
+                    self.card_sent();
+                    crate::timeline::sent(sending, *submitted, stamp);
+                    let _card = crate::timeline::card_wait(Some(*submitted));
+                    self.finish_fence(*submitted, started);
                 }
                 // With timing on each group is one of `runs` (and the compare
                 // of copies in the card's memory, with the last): every
@@ -6512,29 +6538,13 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let mut from = 0;
-                for to in cuts.iter().copied().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
-                }
+                self.send_groups(&lists, &cuts);
                 self.card_sent();
-                let waited = self
-                    .queue
-                    .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp);
-                match waited {
-                    Ok(()) => {
-                        working(false);
-                        #[cfg(feature = "diagnostics")]
-                        let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
-                        stood(started);
-                        working(true);
-                    }
-                    Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
-                }
+                #[cfg(feature = "diagnostics")]
+                let _card = crate::timeline::card_wait(Some(*submitted));
+                self.finish_fence(*submitted, started);
             }
             let _ = started;
         }
@@ -6546,7 +6556,9 @@ impl Host {
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
         let gpu = prepared.elapsed();
-        SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
+        let prep = prepared - started;
+        SUBMISSION_US[0].fetch_add(prep.as_micros() as u64, Ordering::Relaxed);
+        crate::submit::note_prepare(prep.as_nanos() as u64);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
@@ -6567,6 +6579,7 @@ impl Host {
         }
         // SAFETY: a plain query.
         if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+            crate::submit::note_failure();
             fail(format_args!(
                 "host GPU device removed after a submission of {} lists{}{}",
                 runs.len(),
@@ -7113,6 +7126,28 @@ impl HostList {
     /// last [`HostList::reset`] (those [`HostList::count_command`] counted).
     pub(crate) fn commands(&self) -> u64 {
         self.commands.load(Ordering::Relaxed)
+    }
+
+    /// Resource references the list's deferred work holds (copies, uploads,
+    /// kept host objects, textures, writes, read-backs, texture states and
+    /// twins, and its prelude if made). This is input to the estimated
+    /// submission payload ([`crate::submit`]), not a count of every Metal
+    /// descriptor a command binds.
+    pub(crate) fn resource_refs(&self) -> u64 {
+        let deferred = self.deferred();
+        let mut refs = (deferred.copies.len()
+            + deferred.uploads.len()
+            + deferred.plane_uploads.len()
+            + deferred.kept.len()
+            + deferred.textures.len()
+            + deferred.writes.len()
+            + deferred.backs.len()
+            + deferred.texture_backs.len()) as u64;
+        drop(deferred);
+        refs += self.states.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
+        refs += self.twins.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
+        refs += u64::from(self.prelude.get().is_some_and(|prelude| prelude.is_some()));
+        refs
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -9634,6 +9669,7 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::shadow::memory_line();
         crate::mem::line();
+        crate::submit::line(STARTED.load(Ordering::Relaxed).saturating_sub(FINISHED.load(Ordering::Relaxed)));
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);

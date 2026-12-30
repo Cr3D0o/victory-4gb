@@ -82,6 +82,8 @@ mod memory;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
+mod submit;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 mod switch;

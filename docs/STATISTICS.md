@@ -1,7 +1,7 @@
 # VIctory 4 GB — statistics, data and charts
 
-This page is the data index for the `codex/fps20-4gb` branch at **v0.6.0**
-(code tag `v0.6.0` at `c39f1bd`, plus this docs refresh). Every number below
+This page is the data index for the `codex/fps20-4gb` branch at **v0.6.1**
+(Part 8; previous tag `v0.6.0` at `c39f1bd`). Every number below
 comes from our own measurements, committed logs or repository counts. No game
 data, screenshots, textures, executables or binary images are stored here;
 see [asset-policy.md](asset-policy.md).
@@ -16,12 +16,12 @@ Read the caveats before quoting a number.
 | Chart | What it shows | Data source |
 | --- | --- | --- |
 | [`banner.svg`](images/banner.svg) | Project header, latest version, headline metrics | `project_stats.json`, `fps_benchmarks.csv` |
-| [`architecture.svg`](images/architecture.svg) | Part 6 memory pressure feeding the Part 7 submission planner, one fence and lifetime rules | `architecture.md` |
+| [`architecture.svg`](images/architecture.svg) | Part 6 memory pressure feeding the Part 7 planner and Part 8 sync layer, one fence and lifetime rules | `architecture.md` |
 | [`fps-benchmarks.svg`](images/fps-benchmarks.svg) | Route and stationary boat FPS across Dathi v9/v13/v14/v17 and December builds against the 20 FPS target | `fps_benchmarks.csv` |
 | [`submission-benchmark.svg`](images/submission-benchmark.svg) | Part 7 before/after sizing, estimated payload, commit time and wall time | `submission_benchmark.csv` |
 | [`gta-vi-dashboard.svg`](images/gta-vi-dashboard.svg) | Final 240 s GTA VI Wine run: 222 logged windows over 228 s at real elapsed time, memory accounting and part-size estimate vs active cap | `gta_vi_part7_windows.csv`, `gta_vi_part7_memory.csv` |
-| [`codebase-dashboard.svg`](images/codebase-dashboard.svg) | Rust lines by package and Part 7 verified test suites | `code_stats.csv`, `test_results.csv`, `project_stats.json` |
-| [`roadmap.svg`](images/roadmap.svg) | Versions v0.2.1 to v0.6.0 (Parts 3–7) and their headline changes | `CHANGELOG.md`, `docs/architecture.md` |
+| [`codebase-dashboard.svg`](images/codebase-dashboard.svg) | Rust lines by package and Part 8 verified test suites | `code_stats.csv`, `test_results.csv`, `project_stats.json` |
+| [`roadmap.svg`](images/roadmap.svg) | Versions v0.2.1 to v0.6.1 (Parts 3–8) and their headline changes | `CHANGELOG.md`, `docs/architecture.md` |
 | `badge-version.svg`, `badge-target.svg`, `badge-license.svg`, `badge-platform.svg`, `badge-tests.svg` | Small README badges generated from repository facts | `project_stats.json`, `LICENSE` |
 
 ## Data files
@@ -31,9 +31,9 @@ CSV only under `docs/data/` and SVG only under `docs/images/`.
 
 | File | Rows | Contents |
 | --- | ---: | --- |
-| [`project_stats.json`](data/project_stats.json) | 1 object | Version, workspace package/file/line counts, dataset/image counts, headline Part 7 and benchmark metrics |
+| [`project_stats.json`](data/project_stats.json) | 1 object | Version, workspace package/file/line counts, dataset/image counts, headline Part 8 test and benchmark metrics |
 | [`code_stats.csv`](data/code_stats.csv) | 11 | Rust files, Rust lines and `#[test]` attribute counts for 9 library crates, the `victory` app and `xtask` |
-| [`test_results.csv`](data/test_results.csv) | 12 | Passed, failed and ignored counts for each Part 7 verified Wine suite |
+| [`test_results.csv`](data/test_results.csv) | 13 | Passed, failed and ignored counts for each Part 8 verified Wine suite |
 | [`fps_benchmarks.csv`](data/fps_benchmarks.csv) | 21 | Route, stationary-boat, capture and six-cycle A/B phase FPS benchmarks with frames, time, coverage and notes |
 | [`gpu_command_breakdown.csv`](data/gpu_command_breakdown.csv) | 11 | GPU command timing components for Dathi v9, v14 and v17 in ms/frame or percent |
 | [`submission_benchmark.csv`](data/submission_benchmark.csv) | 5 | Part 7 legacy/static, NORMAL, ELEVATED, HIGH and CRITICAL submission sizing and timing |
@@ -151,24 +151,29 @@ passes) and returned to ELEVATED. Neither reached the world scene.
 
 ### Repository and verification data
 
-`code_stats.csv` was counted from the v0.6.0 tree with the docs refresh:
+`code_stats.csv` was counted from the v0.6.1 tree:
 11 workspace packages (9 library crates, the `victory` app and `xtask`),
-232 Rust files, 212,177 lines of Rust and 1,260 `#[test]` attributes.
-`victory-gpu` is the largest package (101 files, 115,573 lines, 580 test
+233 Rust files, 216,411 lines of Rust and 1,279 `#[test]` attributes.
+`victory-gpu` is the largest package (102 files, 119,807 lines, 599 test
 attributes), followed by `victory-shader` (44 files, 52,048 lines) and
 `victory-hle` (36 files, 23,978 lines).
 
-`test_results.csv` lists the Part 7 Wine suites run for this milestone:
-131 passed, 5 ignored and 0 failed across the listed suites. The five
-ignored tests are four in the Part 7 suites
-(`submit::tests::measure_submission_splitting`,
+`test_results.csv` lists the Part 8 Wine suites run for this milestone:
+161 passed, 5 ignored and 0 failed across the listed suites. The ignored
+tests are the measurement tests (`submit::tests::measure_submission_splitting`,
 `mem::tests::measure_adaptive_memory`, `shadow::runs_of_equal_pages` and
 `shadow::measure_shadow_memory`) plus the pre-existing ignored
-`indirect::tests::host_list_budget_starts_empty_at_each_submission`. Two
-untouched `descriptor::host::tests` cases fail on Wine with `left: None,
-right: None` (view cache, unrelated to submission); they are not in the 131
-count. Compilation and clippy for the `victory-gpu` library pass with 0
-warnings.
+`indirect::tests::host_list_budget_starts_empty_at_each_submission`. The
+`shadow::` suite was run with `--test-threads=1` because its global memory
+counters flake under parallel execution. `sync::tests` (19 tests) is
+simulated tracker testing, not hardware fault injection. A full parallel
+library run also hit pre-existing failures in `descriptor::host::tests` (2),
+`pipeline::library` rejected-blob, `resource` depth-twin root signature and
+`root::tests::malformed_blobs_are_rejected_by_the_host`, and stalled in
+unrelated virtual-memory/watch tests; those modules are untouched by Part 8.
+Compilation and clippy for the `victory-gpu` library pass with 0 warnings.
+Part 8 tracking overhead in its Wine debug unit test: 20,000 submissions in
+400.95 ms (20.05 µs each, bookkeeping only).
 
 Version history measured in this branch:
 
@@ -179,6 +184,7 @@ Version history measured in this branch:
 | v0.4.0 | Part 5 | Windowed shadow memory | demand-driven windows; 240 s run to scene change at end |
 | v0.5.0 | Part 6 | Adaptive memory management | 4 pressure states; 8/8 admissions in final run |
 | v0.6.0 | Part 7 | Adaptive Metal submission | 26,836 requests, 0 failed fences in final run |
+| v0.6.1 | Part 8 | GPU synchronisation and crash recovery | 19 sync tests; 161 relevant tests passed; 20.05 µs tracking cost |
 
 ## Measurement rules
 
@@ -196,8 +202,9 @@ Version history measured in this branch:
 5. **GTA VI runs** are on the Apple M3/8 GB Wine target. The final run never
    left the startup screen; the earlier run crashed before a playable world.
    Do not read either as proof of world loading.
-6. **Tests**: 2 pre-existing Wine descriptor failures are kept visible and
-   are not hidden by the 131 passed count.
+6. **Tests**: 2 pre-existing Wine descriptor failures (and 3 other pre-existing
+   full-library Wine/D3DMetal failures) are kept visible and are not hidden
+   by the 161 passed count. `sync::tests` failures are simulated.
 
 ## Updating the data
 

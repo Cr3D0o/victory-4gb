@@ -612,6 +612,64 @@ Metal descriptor memory (not exposed by D3DMetal). Recovery beyond fatal
 error propagation and the existing device-removal report belongs to Parts
 8–9.
 
+### GPU synchronisation, cross-queue reliability and crash recovery (Part 8)
+
+Part 8 inserts a bounded, single-mutex synchronisation tracker
+(`crates/victory-gpu/src/sync.rs`) beside the existing Part 7 submission
+path. It does not add command buffers, global GPU waits or a second allocator.
+Every host submission gets a unique id and queue id, passes through
+`CREATED → RECORDED → QUEUED → SUBMITTED → EXECUTING → COMPLETED` (or a
+terminal `FAILED`/`CANCELLED`/`TIMED_OUT`) and is bound to the host fence and
+the host-list resource identities. Part 7 split parts stay one submission
+with one final fence value. Title queue waits/signals, the async lane and the
+upload-ahead copy worker register queue kinds, consumer waits and producer
+fence mappings; cycles and missing producers are rejected. Virtual fences use
+unique keys allocated at creation, monotonic signal values, idempotent
+duplicates, ignored stale values and a separate failure state that wakes CPU
+waiters without advancing completion. Host waits use bounded event slices
+that check fence failure and device removal instead of infinite waits.
+
+Timeouts use monotonic time with soft 10 s / hard 60 s defaults
+(`VICTORY_SYNC_TIMEOUT_MS`, `VICTORY_SYNC_HARD_TIMEOUT_MS`). Hard timeout
+applies only to submissions waiting on dependencies, fences or queue state;
+execution-only GPU work gets throttled slow warnings and is not force-failed.
+Recovery levels: L1 fails an isolated submission and propagates to dependents,
+fence waiters and resources; L2 stalls an affected queue, drops its held and
+async-lane work and refuses unsafe resume; L3 marks the device unavailable,
+refuses new host work, fails live submissions/fences/waiters and releases
+resources only after confirmed device termination, with no Metal reset or
+re-creation; L4 `Host::fail` takes a 4,096-byte snapshot before marking the
+device lost and uses the existing fatal crash path. Resources held by
+unconfirmed GPU work are `Abandoned` and cannot be reclaimed; completion,
+pre-submission cancellation or confirmed device loss makes them safe.
+Throttled diagnostics and the snapshot list last completed/submitted/failed
+work, live submissions, unresolved fences with expected/observed values,
+cross-queue edges, recovery history, Metal error fields (when supplied) and
+memory pressure. Details and limits: [`GPU_SYNCHRONISATION.md`](GPU_SYNCHRONISATION.md).
+
+`sync::tests` adds 19 deterministic Wine tests for normal/multiple queues,
+cross-queue dependencies, fence signal/wait and duplicate/stale values, failed
+submission propagation, unsignaled fences, cycles, queue timeout, resource
+lifetime, split ordering, device failure, shutdown, diagnostics, snapshot
+bound and overhead (20,000 tracked submissions in 400.95 ms, 20.05 µs each in
+a Wine debug build; bookkeeping only). Relevant suites total 161 passed, 5
+ignored, 0 failed. These tests simulate failures; no real Metal error
+injection is available. The earlier saved GTA VI crash was Metal queue
+OutOfMemory followed by 0xc0000005 under memory exhaustion; no saved log or
+source string `Unsignaled CrossQueueBarrier` was found. Part 8 does not claim
+to fix that crash or world loading.
+
+Part 8 direct launch (final build, Wine D3DMetal, 180 s): stayed on the
+startup screen at 30.0 fps, 13 draws/frame, 0 dropped frames, 26 cached
+shaders, 0 compile failures, 0 failed fences (last window 124 requests, 154
+parts, 124/124/0 fences), ELEVATED pressure, host 837 MB, GPU 512 MB; no
+Metal error before timeout and no Prestream, scene change or playable world.
+An earlier run before two final tracking-order fixes reached a low-draw
+loading state under CRITICAL pressure, hit Metal queue OutOfMemory at about
+143 s and exited code 1; it logged no `Unsignaled CrossQueueBarrier` and no
+Elvora device-lost diagnostic. That Metal OOM is not delivered through
+D3D12 and remains unfixed.
+
 ## Shaders
 
 `victory_shader::ir::build` turns a native program into SSA, one

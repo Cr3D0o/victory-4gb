@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
+use crate::object::{self, E_FAIL, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
@@ -37,6 +37,8 @@ struct Queue {
     object: Object,
     kind: u32,
     desc: QueueDesc,
+    /// Identity in the GPU synchronisation tracker.
+    sync_id: u64,
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
     #[cfg(windows)]
@@ -61,6 +63,41 @@ enum Held {
 /// The queues that hold something (their addresses).
 #[cfg(windows)]
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Live queue addresses mapped to their sync identities, for the async lane.
+#[cfg(windows)]
+static QUEUE_ADDRS: std::sync::Mutex<Vec<(usize, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Register a queue address side table entry and return its sync identity.
+#[cfg(windows)]
+fn addr_of(this: This) -> u64 {
+    let id = queue(this).sync_id;
+    let mut addrs = lock(&QUEUE_ADDRS);
+    if !addrs.iter().any(|(addr, _)| *addr == this as usize) {
+        addrs.push((this as usize, id));
+    }
+    id
+}
+
+#[cfg(windows)]
+pub(super) fn sync_of(addr: usize) -> Option<u64> {
+    lock(&QUEUE_ADDRS)
+        .iter()
+        .find(|(a, _)| *a == addr)
+        .map(|(_, id)| *id)
+}
+
+/// Whether work for the queue at `addr` may still run.
+#[cfg(windows)]
+pub(super) fn usable(addr: usize) -> bool {
+    if crate::sync::device_is_lost() {
+        return false;
+    }
+    match sync_of(addr) {
+        Some(id) => !crate::sync::queue_failed(id),
+        None => true,
+    }
+}
 
 #[cfg(windows)]
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -329,6 +366,14 @@ pub(crate) fn release_held(all: bool) {
             // SAFETY: a live queue: one released is taken off the list.
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
+            if !usable(q) {
+                // Failed queue: drop held work rather than run it with
+                // unknown dependencies; held lists are not recycled as run.
+                held.clear();
+                lock(&WAITING).retain(|&w| w != q);
+                moved = true;
+                continue;
+            }
             loop {
                 match held.first() {
                     None => break,
@@ -507,6 +552,7 @@ pub(crate) extern "system" fn create(
         },
         kind: desc.kind,
         desc,
+        sync_id: crate::sync::register_queue(crate::sync::QueueKind::from_d3d12_kind(desc.kind)),
         #[cfg(windows)]
         held: Default::default(),
     });
@@ -559,6 +605,7 @@ extern "system" fn release(this: This) -> u32 {
     #[cfg(windows)]
     if left == 0 {
         lock(&WAITING).retain(|&q| q != this as usize);
+        lock(&QUEUE_ADDRS).retain(|(addr, _)| *addr != this as usize);
     }
     left
 }
@@ -576,6 +623,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        if !this.is_null() {
+            addr_of(this);
+            if !usable(this as usize) {
+                tracing::debug!(queue = format_args!("{:#x}", this as usize), "submission refused: queue or device is failed");
+                return;
+            }
+        }
         if behind::on() && !this.is_null() {
             behind::submit(this, lists);
             return;
@@ -711,6 +765,11 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _called = crate::timeline::span("the title's queue Signal");
     #[cfg(windows)]
+    if !this.is_null() {
+        let qid = addr_of(this);
+        crate::sync::note_fence_producer(crate::fence::key_of(fence), qid, value, None);
+    }
+    #[cfg(windows)]
     if behind::on() && !this.is_null() {
         behind::signal(this, fence, value);
         return S_OK;
@@ -726,8 +785,20 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if crate::host::late_signal(fence as usize, value) {
         return S_OK;
     }
-    let _ = this;
-    crate::fence::signal(fence, value)
+    #[cfg(windows)]
+    {
+        let qid = (!this.is_null()).then(|| addr_of(this));
+        let outcome = crate::fence::set_with(fence, value, None, qid);
+        match outcome {
+            crate::sync::SignalOutcome::Rejected { .. } => E_FAIL,
+            _ => S_OK,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = this;
+        crate::fence::signal(fence, value)
+    }
 }
 /// From here on the queue runs nothing it is given until `fence` reaches
 /// `value`: how the console orders work between queues (the title's
@@ -753,6 +824,17 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
+        let qid = addr_of(this);
+        match crate::sync::queue_wait(qid, crate::fence::key_of(fence), value) {
+            crate::sync::WaitOutcome::Failed(reason) => {
+                tracing::warn!(queue = format_args!("{:#x}", this as usize), value, reason = %reason, "queue wait refused: fence failed");
+                return E_FAIL;
+            }
+            crate::sync::WaitOutcome::Reached(_) | crate::sync::WaitOutcome::Pending => {}
+        }
+        if crate::sync::queue_failed(qid) {
+            return E_FAIL;
+        }
         if behind::on() && waits() {
             behind::wait(this, fence, value);
             return S_OK;
@@ -907,6 +989,10 @@ extern "system" fn present(
     crate::timeline::title_thread();
     // Submissions sent to the card and not waited for are settled first,
     // and what that frees runs in its own order, before anything is forced.
+    #[cfg(windows)]
+    if !this.is_null() {
+        addr_of(this);
+    }
     #[cfg(windows)]
     if behind::on() {
         // The present goes into the line of what the queues were given.

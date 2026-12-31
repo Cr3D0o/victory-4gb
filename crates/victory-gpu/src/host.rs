@@ -40,6 +40,10 @@ pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
+    /// Tracker queue identity for submissions on the host queue.
+    sync_queue: crate::sync::QueueId,
+    /// Tracker fence identity for the host's internal fence.
+    fence_key: crate::sync::FenceKey,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
     event: HANDLE,
@@ -346,7 +350,9 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         a.queue.Signal(&a.fence, a.value)?;
         if a.fence.GetCompletedValue() < a.value {
             a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+            if let Err(why) = wait_host_event(a.event, None, a.value) {
+                tracing::warn!(reason = %why, "waiting for card memory to become resident failed");
+            }
         }
     }
     let us = started.elapsed().as_micros() as u64;
@@ -877,7 +883,7 @@ fn card_clock_watch(clock: &'static CardClock) {
         // SAFETY: the clock's fence and this thread's event.
         unsafe {
             if clock.fence.SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
+                let _ = wait_host_event(event, None, target);
             }
         }
         seen = target;
@@ -965,7 +971,13 @@ pub fn on_failure(report: fn(&str) -> !) {
 /// the debug layer's first error, if any (`VICTORY_D3D12_DEBUG=1` in a
 /// diagnostics build names the command).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
-    let mut text = what.to_string();
+    let reason = what.to_string();
+    let mut text = reason.clone();
+    // Capture the bounded sync snapshot before device_lost moves live
+    // submissions to failed history.
+    let snapshot = crate::sync::crash_snapshot(crate::mem::pressure().name());
+    let sync_summary = crate::sync::mark_device_lost(&reason);
+    crate::fence::fail_all(&reason);
     if let Some(host) = host() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
@@ -980,6 +992,8 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             None => {}
         }
     }
+    text.push_str(&format!("; {sync_summary}\n"));
+    text.push_str(&snapshot);
     tracing::error!("{text}");
     // Tests have no log: the reason goes to their output.
     #[cfg(test)]
@@ -996,6 +1010,69 @@ static HOST: OnceLock<Option<Host>> = OnceLock::new();
 #[cfg(feature = "diagnostics")]
 pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
+}
+
+/// Device removal reason, if a host device exists and was removed. Never
+/// creates the device, so CPU-side fence waits can check health cheaply.
+pub(crate) fn device_failure_reason() -> Option<String> {
+    let host = HOST.get()?.as_ref()?;
+    // SAFETY: a plain query on a live device.
+    match unsafe { host.device.GetDeviceRemovedReason() } {
+        Ok(()) => None,
+        Err(e) => Some(format!("device removed: {e}")),
+    }
+}
+
+/// Waits for one of our events in bounded slices. A live device is never
+/// aborted by a timeout alone: slow waits log through the sync tracker and
+/// keep waiting. Fence failure or device removal ends the wait with an
+/// explicit error so no CPU thread hangs on failed GPU work.
+fn wait_host_event(
+    event: HANDLE,
+    fence_key: Option<crate::sync::FenceKey>,
+    value: u64,
+) -> Result<(), String> {
+    let cfg = crate::sync::config();
+    let started = std::time::Instant::now();
+    let mut next_note = cfg.soft_timeout_ms.max(1);
+    let mut next_eval = 1000u64;
+    loop {
+        let slice = cfg.poll_ms.clamp(1, 50) as u32;
+        // SAFETY: a valid event handle.
+        let code = unsafe { WaitForSingleObject(event, slice) };
+        if code.0 == 0 {
+            if let Some(key) = fence_key
+                && let Some(reason) = crate::sync::fence_failure(key)
+            {
+                return Err(format!("fence failed: {reason}"));
+            }
+            return Ok(());
+        }
+        if code.0 != 258 {
+            return Err(format!("event wait failed ({})", code.0));
+        }
+        if let Some(key) = fence_key
+            && let Some(reason) = crate::sync::fence_failure(key)
+        {
+            return Err(format!("fence failed: {reason}"));
+        }
+        if let Some(reason) = device_failure_reason() {
+            let _ = crate::sync::device_lost(&reason);
+            return Err(reason);
+        }
+        let elapsed = started.elapsed().as_millis() as u64;
+        if elapsed >= next_eval {
+            next_eval = elapsed.saturating_add(1000);
+            let _ = crate::sync::tracker().evaluate_timeouts(&cfg);
+        }
+        if elapsed >= next_note {
+            next_note = elapsed.saturating_add(cfg.soft_timeout_ms.max(1));
+            match fence_key {
+                Some(key) => crate::sync::note_wait_slow(key, value, elapsed),
+                None => tracing::warn!(value, elapsed, "host event wait is slow"),
+            }
+        }
+    }
 }
 
 /// The host GPU, created on first use; `None` without one (a run then
@@ -1117,6 +1194,8 @@ fn create() -> windows::core::Result<Host> {
             ..Default::default()
         })?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let sync_queue = crate::sync::register_queue(crate::sync::QueueKind::Direct);
+        let fence_key = crate::sync::new_fence_key();
         let event = CreateEventW(None, false, false, None)?;
         let rtvs: ID3D12DescriptorHeap =
             device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -1140,6 +1219,8 @@ fn create() -> windows::core::Result<Host> {
             device,
             queue,
             fence,
+            sync_queue,
+            fence_key,
             submitted: Mutex::new(0),
             event,
             rtvs,
@@ -3020,6 +3101,7 @@ mod relay_tests {
 
         let run = |fence| Late::Run(Flight {
             number: fence,
+            submission: None,
             fence,
             lists: Vec::new(),
             order: Vec::new(),
@@ -3126,6 +3208,8 @@ type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 struct Sent {
     /// Its number among the submissions started.
     number: u64,
+    /// Sync tracker submission, completed only when the GPU work is known done.
+    submission: Option<crate::sync::SubmissionId>,
     card: Option<CardPlan>,
     back: Vec<Declared>,
     /// What was taken off it to be done on the card.
@@ -3141,6 +3225,8 @@ struct Sent {
 /// what is to be done once it has run.
 struct Flight {
     number: u64,
+    /// Sync tracker submission, completed when the flight lands.
+    submission: Option<crate::sync::SubmissionId>,
     /// The value signalled on the host's fence behind it.
     fence: u64,
     lists: Vec<crate::list::Detached>,
@@ -3799,7 +3885,9 @@ fn late_helper() {
             if host.fence.SetEventOnCompletion(target, event).is_ok() {
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
-                WaitForSingleObject(event, INFINITE);
+                if let Err(why) = wait_host_event(event, Some(host.fence_key), target) {
+                    self::fail(format_args!("waiting for submissions sent ahead failed ({why})"));
+                }
             }
         }
         {
@@ -3965,10 +4053,9 @@ fn relay_worker() {
                 // SAFETY: the host's fence and this thread's event.
                 let wait_started = std::time::Instant::now();
                 let waited = unsafe {
-                    host.fence.SetEventOnCompletion(target, event).map(|()| {
-                        WaitForSingleObject(event, INFINITE);
-                    })
-                };
+                    host.fence.SetEventOnCompletion(target, event).map_err(|e| e.to_string())
+                }
+                .and_then(|()| wait_host_event(event, Some(host.fence_key), target));
                 crate::submit::note_wait(wait_started.elapsed().as_nanos() as u64);
                 if waited.is_err() {
                     crate::submit::note_failure();
@@ -5335,7 +5422,9 @@ impl Host {
                     fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    if let Err(why) = wait_host_event(event, None, sent) {
+                        fail(format_args!("waiting for a card-memory fetch failed ({why})"));
+                    }
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -5350,7 +5439,9 @@ impl Host {
                 fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                WaitForSingleObject(event, INFINITE);
+                if let Err(why) = wait_host_event(event, None, sent) {
+                    fail(format_args!("waiting for a card-memory fetch failed ({why})"));
+                }
                 Ok(after)
             })()
         };
@@ -5497,6 +5588,7 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
+                    self.tracker_flight_done(&flight);
                     #[cfg(feature = "diagnostics")]
                     if batch_timing() {
                         self.collect_batch_times(flight.fence, flight.order.iter().map(|&i| flight.lists[i].host()));
@@ -5639,7 +5731,9 @@ impl Host {
                     self.queue.Signal(&self.fence, *submitted)?;
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    if let Err(why) = wait_host_event(self.event, Some(self.fence_key), *submitted) {
+                        fail(format_args!("waiting for a card-memory fetch failed ({why})"));
+                    }
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -5785,6 +5879,7 @@ impl Host {
             *target = *submitted;
             items.push(Late::Run(Flight {
                 number: sent.number,
+                submission: sent.submission,
                 fence: *target,
                 lists,
                 order,
@@ -5840,6 +5935,7 @@ impl Host {
             *target = *submitted;
             items.push(Late::Run(Flight {
                 number,
+                submission: sent.submission,
                 fence: *target,
                 lists: Vec::new(),
                 order: Vec::new(),
@@ -5910,30 +6006,33 @@ impl Host {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the fence and event are ours, under the
                 // submission lock; `submitted` is the last value signalled.
-                unsafe {
+                let wait_result = unsafe {
                     if let Err(e) = self.fence.SetEventOnCompletion(*submitted, self.event) {
                         crate::submit::note_fence_failed();
-                        fail(format_args!(
+                        let why = format!(
                             "submissions sent ahead could not register their completion event ({e})"
-                        ));
+                        );
+                        self.tracker_fail(None, &why);
+                        fail(format_args!("{why}"));
                     }
                     working(false);
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(Some(*submitted));
                     let wait_started = std::time::Instant::now();
-                    let code = WaitForSingleObject(self.event, INFINITE);
+                    let result = wait_host_event(self.event, Some(self.fence_key), *submitted);
                     crate::submit::note_wait(wait_started.elapsed().as_nanos() as u64);
-                    if code.0 != 0 {
-                        crate::submit::note_fence_failed();
-                        fail(format_args!(
-                            "waiting for {flights} submissions sent ahead failed ({})",
-                            code.0
-                        ));
-                    }
-                    crate::submit::note_fence_completed(flights as u64);
-                    stood(waiting);
-                    working(true);
+                    result
+                };
+                if let Err(why) = wait_result {
+                    crate::submit::note_fence_failed();
+                    self.tracker_fail(None, &why);
+                    fail(format_args!(
+                        "waiting for {flights} submissions sent ahead failed ({why})"
+                    ));
                 }
+                crate::submit::note_fence_completed(flights as u64);
+                stood(waiting);
+                working(true);
                 let gpu = waiting.elapsed();
                 LATE_STATS[12].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
                 LATE_WAITED[why.min(10)].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -5994,6 +6093,7 @@ impl Host {
                 match item {
                     Late::Run(mut flight) => {
                         last = flight.number;
+                        self.tracker_flight_done(&flight);
                         #[cfg(feature = "diagnostics")]
                         if batch_timing() {
                             self.collect_batch_times(flight.fence, flight.order.iter().map(|&i| flight.lists[i].host()));
@@ -6128,32 +6228,115 @@ impl Host {
     /// for it and times the wait for Part 7 diagnostics. Failure is fatal:
     /// without a signalled fence and a completed wait the submission's
     /// resources cannot be released safely.
-    unsafe fn finish_fence(&self, value: u64, waiting: std::time::Instant) {
+    unsafe fn finish_fence(
+        &self,
+        value: u64,
+        waiting: std::time::Instant,
+        submission: Option<crate::sync::SubmissionId>,
+    ) {
         match unsafe { self.queue.Signal(&self.fence, value) } {
-            Ok(()) => crate::submit::note_fence_signalled(1),
+            Ok(()) => {
+                crate::submit::note_fence_signalled(1);
+            }
             Err(e) => {
                 crate::submit::note_fence_failed();
-                fail(format_args!("a submission could not be followed by a signal ({e})"));
+                let why = format!("a submission could not be followed by a signal ({e})");
+                self.tracker_fail(submission, &why);
+                fail(format_args!("{why}"));
             }
         }
         if let Err(e) = unsafe { self.fence.SetEventOnCompletion(value, self.event) } {
             crate::submit::note_fence_failed();
-            fail(format_args!("a submission could not register its completion event ({e})"));
+            let why = format!("a submission could not register its completion event ({e})");
+            self.tracker_fail(submission, &why);
+            fail(format_args!("{why}"));
         }
         working(false);
         let wait = std::time::Instant::now();
-        let code = unsafe { WaitForSingleObject(self.event, INFINITE) };
+        let outcome = wait_host_event(self.event, Some(self.fence_key), value);
         crate::submit::note_wait(wait.elapsed().as_nanos() as u64);
-        if code.0 != 0 {
+        if let Err(why) = outcome {
             crate::submit::note_fence_failed();
-            fail(format_args!("waiting for a submission's fence failed ({})", code.0));
+            self.tracker_fail(submission, &why);
+            fail(format_args!("waiting for a submission's fence failed ({why})"));
         }
         crate::submit::note_fence_completed(1);
+        // The event wait confirmed the GPU reached this value; only now is
+        // the tracker fence advanced. A failed wait above never reaches here.
+        let _ = crate::sync::fence_signal(
+            self.fence_key,
+            value,
+            submission,
+            Some(self.sync_queue),
+        );
         stood(waiting);
         working(true);
     }
 
+    /// A flight's fence is known reached when it lands: advance the tracker
+    /// fence and complete its submission only at this confirmed point.
+    fn tracker_flight_done(&self, flight: &Flight) {
+        let _ = crate::sync::fence_signal(
+            self.fence_key,
+            flight.fence,
+            flight.submission,
+            Some(self.sync_queue),
+        );
+        if let Some(id) = flight.submission
+            && let Err(e) = crate::sync::transition(id, crate::sync::SubmissionState::Completed)
+        {
+            tracing::warn!(submission = id, error = %e, "landed flight completion rejected");
+        }
+    }
+
+    /// Creates a tracked submission for a host batch. Resources are named by
+    /// their host-list identity so the tracker can pin them until completion
+    /// or confirmed device termination; it never frees anything itself.
+    fn tracker_begin(&self, runs: &[&HostList]) -> Option<crate::sync::SubmissionId> {
+        let resources: Vec<crate::sync::ResourceId> = runs
+            .iter()
+            .map(|list| std::ptr::from_ref(*list) as usize as u64)
+            .collect();
+        let id = match crate::sync::create_submission(self.sync_queue, &[], &resources) {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::warn!(error = %e, "host submission is not tracked");
+                return None;
+            }
+        };
+        let _ = crate::sync::transition(id, crate::sync::SubmissionState::Recorded);
+        let _ = crate::sync::transition(id, crate::sync::SubmissionState::Queued);
+        Some(id)
+    }
+
+    fn tracker_submit(&self, id: Option<crate::sync::SubmissionId>, expected: u64) {
+        if let Some(id) = id
+            && let Err(e) = crate::sync::tracker().submit_with_fence(id, self.fence_key, expected)
+        {
+            tracing::warn!(submission = id, error = %e, "host submission state transition rejected");
+        }
+    }
+
+    fn tracker_complete(&self, id: Option<crate::sync::SubmissionId>) {
+        if let Some(id) = id
+            && let Err(e) = crate::sync::transition(id, crate::sync::SubmissionState::Completed)
+        {
+            tracing::warn!(submission = id, error = %e, "host submission completion rejected");
+        }
+    }
+
+    fn tracker_fail(&self, id: Option<crate::sync::SubmissionId>, why: &str) {
+        if let Some(id) = id {
+            let _ = crate::sync::tracker().fail(id, crate::sync::Failure::submission(why));
+        }
+        let _ = crate::sync::tracker().fence_fail(self.fence_key, crate::sync::Failure::submission(why));
+    }
+
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        if crate::sync::device_is_lost() || crate::sync::queue_failed(self.sync_queue) {
+            tracing::debug!("host submission refused: device lost or host queue stalled");
+            return None;
+        }
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -6440,12 +6623,15 @@ impl Host {
             crate::submit::log_request(runs.len(), lists.len(), &total, &plan, pressure, timed_calls);
         }
         let cuts = plan.cuts;
+        let tracker_id = self.tracker_begin(runs);
         if late {
             *submitted += 1;
+            let expected = *submitted;
+            self.tracker_submit(tracker_id, expected);
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 self.send_groups(&lists, &cuts);
-                self.queue.Signal(&self.fence, *submitted)
+                self.queue.Signal(&self.fence, expected)
             };
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
@@ -6454,9 +6640,13 @@ impl Host {
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
                 crate::submit::note_fence_failed();
-                fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+                let why = format!("a submission sent ahead could not be followed by a signal ({e})");
+                self.tracker_fail(tracker_id, &why);
+                fail(format_args!("{why}"));
             }
             crate::submit::note_fence_signalled(1);
+            // The tracker fence advances and the submission completes only
+            // when landing confirms the GPU reached this value.
             #[cfg(feature = "diagnostics")]
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
@@ -6473,6 +6663,7 @@ impl Host {
             crate::copystat::submission_ends(lock);
             let sent = Sent {
                 number: this_submission,
+                submission: tracker_id,
                 card,
                 back,
                 own,
@@ -6491,6 +6682,8 @@ impl Host {
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
                 .map(|(&a, &b)| &lists[a..b])
                 .collect();
+            let expected_last = *submitted + groups.len() as u64;
+            self.tracker_submit(tracker_id, expected_last);
             for (i, group) in groups.iter().enumerate() {
                 *submitted += 1;
                 let started = std::time::Instant::now();
@@ -6506,7 +6699,7 @@ impl Host {
                     self.card_sent();
                     crate::timeline::sent(sending, *submitted, stamp);
                     let _card = crate::timeline::card_wait(Some(*submitted));
-                    self.finish_fence(*submitted, started);
+                    self.finish_fence(*submitted, started, tracker_id);
                 }
                 // With timing on each group is one of `runs` (and the compare
                 // of copies in the card's memory, with the last): every
@@ -6535,6 +6728,7 @@ impl Host {
             // The parts go to the queue one after another, then one Signal
             // and one wait: the card runs them in the order they were made.
             *submitted += 1;
+            self.tracker_submit(tracker_id, *submitted);
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
@@ -6544,10 +6738,11 @@ impl Host {
                 crate::timeline::sent(sending, *submitted, stamp);
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(*submitted));
-                self.finish_fence(*submitted, started);
+                self.finish_fence(*submitted, started, tracker_id);
             }
             let _ = started;
         }
+        self.tracker_complete(tracker_id);
         #[cfg(feature = "diagnostics")]
         if batch_timing() {
             self.collect_batch_times(*submitted, runs.iter().copied());

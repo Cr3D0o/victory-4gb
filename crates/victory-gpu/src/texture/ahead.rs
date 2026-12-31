@@ -16,8 +16,12 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
+
+use crate::sync::{self, FenceKey, QueueId, SubmissionState};
 
 use super::Staging;
 use crate::object::This;
@@ -203,8 +207,9 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
+            let sync_queue = sync::register_queue(sync::QueueKind::Copy);
             for n in 0..2 {
-                let worker = Worker::new(&host.device, queue.clone()).ok()?;
+                let worker = Worker::new(&host.device, queue.clone(), sync_queue).ok()?;
                 std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
             }
             Some(Queue(queue))
@@ -218,25 +223,37 @@ struct Worker {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     fence: ID3D12Fence,
+    fence_key: FenceKey,
+    sync_queue: QueueId,
+    event: HANDLE,
 }
 
 // SAFETY: a worker's objects are its thread's own; the queue is free-threaded.
 unsafe impl Send for Worker {}
 
 impl Worker {
-    fn new(device: &ID3D12Device, queue: ID3D12CommandQueue) -> windows::core::Result<Worker> {
+    fn new(device: &ID3D12Device, queue: ID3D12CommandQueue, sync_queue: QueueId) -> windows::core::Result<Worker> {
         // SAFETY: plain object creation.
         unsafe {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
             list.Close()?;
-            Ok(Worker { queue, allocator, list, fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? })
+            let event = CreateEventW(None, false, false, None)?;
+            Ok(Worker {
+                queue,
+                allocator,
+                list,
+                fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                fence_key: sync::new_fence_key(),
+                sync_queue,
+                event,
+            })
         }
     }
 
     fn work(self) {
-        let mut value = 0;
+        let mut value = 0u64;
         loop {
             let mut jobs = Vec::new();
             {
@@ -253,33 +270,117 @@ impl Worker {
                 }
             }
             value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+            if sync::device_is_lost() {
+                fail_jobs(jobs, "device unavailable before uploads ahead ran");
+                continue;
             }
-            finish(jobs);
+            match self.copy(&jobs, value) {
+                Ok(()) => finish(jobs),
+                Err(why) => {
+                    tracing::warn!(error = %why, value, "uploads ahead did not complete; jobs are not marked done");
+                    fail_jobs(jobs, &why);
+                }
+            }
         }
     }
 
-    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
+    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> Result<(), String> {
+        let resources: Vec<sync::ResourceId> = jobs.iter().map(|job| job.copy.serial).collect();
+        let submission = sync::create_submission(self.sync_queue, &[], &resources).map_err(|e| e.to_string())?;
+        sync::transition(submission, SubmissionState::Recorded).map_err(|e| e.to_string())?;
+        sync::transition(submission, SubmissionState::Queued).map_err(|e| e.to_string())?;
         for job in jobs {
             job.staging.refresh();
         }
-        // SAFETY: this worker's allocator and list, whose last submission has
-        // run; the jobs hold what the list names until after the wait.
-        unsafe {
-            self.allocator.Reset()?;
-            self.list.Reset(&self.allocator, None)?;
-            for job in jobs {
-                job.record(&self.list);
+        let ran = (|| -> Result<(), String> {
+            // SAFETY: this worker's allocator and list, whose last submission
+            // has run; the jobs hold what the list names until after the wait.
+            unsafe {
+                self.allocator.Reset().map_err(|e| e.to_string())?;
+                self.list.Reset(&self.allocator, None).map_err(|e| e.to_string())?;
+                for job in jobs {
+                    job.record(&self.list);
+                }
+                self.list.Close().map_err(|e| e.to_string())?;
+                self.queue.ExecuteCommandLists(&[Some(self.list.cast().map_err(|e| e.to_string())?)]);
             }
-            self.list.Close()?;
-            self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
-            self.queue.Signal(&self.fence, value)?;
-            // (Without an event: this waits.)
-            self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+            crate::sync::tracker()
+                .submit_with_fence(submission, self.fence_key, value)
+                .map_err(|e| e.to_string())?;
+            let signalled = unsafe { self.queue.Signal(&self.fence, value) }.map_err(|e| e.to_string());
+            if let Err(e) = signalled {
+                return Err(format!("copy-queue signal failed: {e}"));
+            }
+            unsafe {
+                self.fence
+                    .SetEventOnCompletion(value, self.event)
+                    .map_err(|e| e.to_string())?;
+            }
+            wait_copy_event(self.event, self.fence_key, value)?;
+            let _ = sync::fence_signal(self.fence_key, value, Some(submission), Some(self.sync_queue));
+            Ok(())
+        })();
+        match ran {
+            Ok(()) => {
+                crate::sync::transition(submission, SubmissionState::Completed).map_err(|e| e.to_string())?;
+                Ok(())
+            }
+            Err(why) => {
+                let _ = crate::sync::tracker().fail(submission, sync::Failure::submission(why.clone()));
+                let _ = crate::sync::tracker().fence_fail(self.fence_key, sync::Failure::submission(why.clone()));
+                Err(why)
+            }
         }
-        Ok(())
     }
+}
+
+/// Waits for a copy batch with bounded slices, checking fence failure and
+/// device removal. A slow live device keeps waiting and logs; failure returns
+/// explicitly so the jobs are never marked done.
+fn wait_copy_event(event: HANDLE, fence_key: FenceKey, value: u64) -> Result<(), String> {
+    let cfg = sync::config();
+    let started = std::time::Instant::now();
+    let mut next_note = cfg.soft_timeout_ms.max(1);
+    loop {
+        if let Some(reason) = sync::fence_failure(fence_key) {
+            return Err(format!("copy fence failed: {reason}"));
+        }
+        if let Some(reason) = crate::host::device_failure_reason() {
+            let _ = sync::device_lost(&reason);
+            return Err(reason);
+        }
+        // SAFETY: a valid event handle.
+        let code = unsafe { WaitForSingleObject(event, cfg.poll_ms.clamp(1, 50) as u32) };
+        if code.0 == 0 {
+            if let Some(reason) = sync::fence_failure(fence_key) {
+                return Err(format!("copy fence failed: {reason}"));
+            }
+            return Ok(());
+        }
+        if code.0 != 258 {
+            return Err(format!("copy event wait failed ({})", code.0));
+        }
+        let elapsed = started.elapsed().as_millis() as u64;
+        if elapsed >= next_note {
+            next_note = elapsed.saturating_add(cfg.soft_timeout_ms.max(1));
+            sync::note_wait_slow(fence_key, value, elapsed);
+        }
+    }
+}
+
+/// A failed copy batch is never reported as complete: callbacks are not run,
+/// the host copies are left for the ordinary list path to upload, and waiters
+/// are woken so they do not block forever.
+fn fail_jobs(jobs: Vec<Arc<Job>>, why: &str) {
+    for job in &jobs {
+        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        job.copy.ahead.store(LISTED, Relaxed);
+        tracing::warn!(serial = job.copy.serial, error = %why, "texture upload ahead failed; the copy stays pending for the list path");
+    }
+    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+    IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
+    LANDED.notify_all();
 }
 
 impl Job {

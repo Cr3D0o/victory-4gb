@@ -47,7 +47,7 @@ badge(f'{OUT}/badge-version.svg','version',PS['version'],'#2563eb')
 badge(f'{OUT}/badge-target.svg','target','20 FPS','#b45309')
 badge(f'{OUT}/badge-license.svg','license','GPL-3.0-or-later','#047857')
 badge(f'{OUT}/badge-platform.svg','platform','Windows x64 · D3D12','#475569')
-badge(f'{OUT}/badge-tests.svg','Part 7 suites',f"{PS['part7_tests_passed']} passed",'#047857')
+badge(f'{OUT}/badge-tests.svg','Part 8 suites',f"{PS['part7_tests_passed']} passed",'#047857')
 
 # ---------------- banner ----------------
 W,H=1200,330
@@ -64,11 +64,11 @@ for gx in range(0,1200,60):
 for gy in range(0,H,60):
     s+=line(0,gy,W,gy,'#ffffff',0.4,extra='opacity="0.035"')
 s+=rect(40,32,244,26,'#0e2a3e',13,stroke='#1d4ed8',sw=1)
-s+=txt(58,49,'ELVORA MILESTONE  ·  PART 7',11,CYAN,'700')
+s+=txt(58,49,'ELVORA MILESTONE  ·  PART 8',11,CYAN,'700')
 s+=txt(40,109,'VIctory 4 GB',60,TEXT,'800')
 s+=txt(42,139,'An Xbox Series title on Windows x64',18,'#cbd5e1','500')
 s+=txt(42,168,'Direct3D 12  ·  Rust  ·  Wine / VIctory / vkd3d / Metal',13.5,MUTED)
-s+=txt(42,208,'Open measurements. Adaptive memory. Adaptive GPU command submission.',13.5,'#7dd3fc','500')
+s+=txt(42,208,'Open measurements. Adaptive memory. Synchronisation and crash recovery.',13.5,'#7dd3fc','500')
 s+=txt(42,236,'Your own game files required. No affiliation with the developer or publisher.',11.5,MUTED)
 # pills
 pill_y=268
@@ -82,7 +82,7 @@ cards=[
  (f"{PS['target_fps']} FPS",'performance target',AMBER),
  (f"{PS['rtx3050_route_fps']:.2f} / {PS['rtx3050_boat_fps']:.2f}",'RTX 3050 route / boat FPS',CYAN),
  (f"{PS['part7_gta_final_requests']:,} / {PS['part7_gta_final_failures']}",'final run requests / failures',GREEN),
- (f"v{PS['version']}",'Part 7 adaptive submission',PURPLE),
+ (f"v{PS['version']}",'Part 8 sync & recovery',PURPLE),
 ]
 for i,(val,lab,col) in enumerate(cards):
     x=690+(i%2)*238; y=44+(i//2)*122; w=220; h=104
@@ -97,7 +97,7 @@ open(f'{OUT}/banner.svg','w').write(s)
 # ---------------- architecture diagram ----------------
 W,H=1200,640
 s=begin(W,H,'Adaptive memory and command submission pipeline')
-s+=header('Adaptive memory → command submission pipeline','Part 6 pressure policy feeds the Part 7 planner. Order, ownership, barriers and one fence stay unchanged.')
+s+=header('Adaptive memory → synchronisation layer','Part 6 pressure → Part 7 planner → Part 8 sync tracker. Order, ownership, barriers and one fence stay unchanged.')
 def box(x,y,w,h,fill=CARD,stroke=BORDER,rx=12): return rect(x,y,w,h,fill,rx,stroke,1)
 def arrow(x1,y1,x2,y2,col='#486581'):
     if abs(y2-y1)<1:
@@ -417,9 +417,9 @@ s+=txt(x+20,y+h-34,f'Total: {total_lines:,} lines · {total_tests:,} test attrib
 # right tests bars
 tx,ty,tw,th=670,112,490,470
 s+=box(tx,ty,tw,th)
-s+=txt(tx+20,ty+30,'Part 7 verified test suites (Wine)',15,TEXT,'700')
-s+=txt(tx+20,ty+49,'Passed tests reported in the Part 7 verification run',10.2,MUTED)
-names={'submit::tests':'submit::tests','shadow::':'shadow','host::tests (descriptor skipped)':'host::tests','indirect::tests::host_*':'indirect host','mem::tests':'mem','host::submit_tests':'host::submit','queue::tests':'queue','host::late_tests':'late','host::relay_tests':'relay','fence::tests':'fence','list::tests':'list','indirect stats':'indirect stats'}
+s+=txt(tx+20,ty+30,'Part 8 verified test suites (Wine)',15,TEXT,'700')
+s+=txt(tx+20,ty+49,'Passed tests reported in the Part 8 verification run',10.2,MUTED)
+names={'sync::tests':'sync','submit::tests':'submit::tests','shadow::':'shadow','host::tests (descriptor skipped)':'host::tests','indirect::tests::host_*':'indirect host','mem::tests':'mem','host::submit_tests':'host::submit','queue::tests':'queue','host::late_tests':'late','host::relay_tests':'relay','fence::tests':'fence','list::tests':'list','indirect stats':'indirect stats'}
 ts=sorted(tests,key=lambda r:int(r['passed']),reverse=True)
 x0=tx+142; xmax=tx+tw-46; bw=xmax-x0; y0=ty+76; rowh=27
 maxp=((max(int(r['passed']) for r in tests)+19)//20)*20
@@ -427,27 +427,28 @@ for gv in [0,maxp//2,maxp]:
     gx=x0+bw*gv/maxp; s+=line(gx,y0-6,gx,y0+len(ts)*rowh-4,GRID,1); s+=txt(gx,ty+th-16,str(gv),9,MUTED,'400','middle')
 for i,r in enumerate(ts):
     yy=y0+i*rowh; v=int(r['passed']); wb=bw*v/maxp
-    col=GREEN if i==0 or r['suite']=='submit::tests' else BLUE
-    s+=txt(tx+20,yy+13,names.get(r['suite'],r['suite']),9.6,TEXT if r['suite'] in ('shadow::','submit::tests') else MUTED,'600' if r['suite'] in ('shadow::','submit::tests') else '500')
+    col=GREEN if i==0 or r['suite'] in ('sync::tests','submit::tests') else BLUE
+    s+=txt(tx+20,yy+13,names.get(r['suite'],r['suite']),9.6,TEXT if r['suite'] in ('shadow::','sync::tests','submit::tests') else MUTED,'600' if r['suite'] in ('shadow::','sync::tests','submit::tests') else '500')
     s+=rect(x0,yy,max(wb,2),13,col,3,extra='opacity="0.86"')
     s+=txt(x0+wb+6,yy+11,str(v),9.4,TEXT,'600')
 s+=txt(tx+20,ty+th-34,f'{tp} passed · {ti} ignored (measurement tests + 1 pre-existing) · {tf} failed in these suites',9.8,GREEN,'600')
-s+=txt(40,622,f'Two untouched descriptor::host::tests cases fail on Wine (left: None, right: None) and are unrelated to submission. Datasets: {ds_count} data files ({csv_count} CSV + {json_count} JSON) in docs/data · {PS["docs_pages"]} pages in docs/*.md.',10,MUTED)
+s+=txt(40,622,f'Relevant suites: {tp} passed, {ti} ignored, {tf} failed. Full parallel lib run also hit pre-existing Wine/D3DMetal failures and hangs (README). Datasets: {ds_count} files ({csv_count} CSV + {json_count} JSON) · {PS["docs_pages"]} docs pages.',9.2,MUTED)
 s+='</svg>\n'
 open(f'{OUT}/codebase-dashboard.svg','w').write(s)
 
 # ---------------- roadmap ----------------
 W,H=1200,420
-s=begin(W,H,'Milestones from Part 3 to Part 7')
-s+=header('Milestones on codex/fps20-4gb','Versions 0.2.1 to 0.6.0. Part 7 is the latest completed part; Parts 8–10 are not included.')
+s=begin(W,H,'Milestones from Part 3 to Part 8')
+s+=header('Milestones on codex/fps20-4gb','Versions 0.2.1 to 0.6.1. Part 8 is the latest completed part; Parts 9–10 are not included.')
 mil=[
  ('v0.2.1','Part 3','Ambient shader recovery',['Wine compile fixes','shader model 5.1 checks','ambient stand-in passes'],'#38bdf8'),
  ('v0.3.0','Part 4','Shadow memory architecture',['large buffers use 4 MiB cells','no whole copies ≥16 MiB','new diagnostics'],'#818cf8'),
  ('v0.4.0','Part 5','Windowed shadow memory',['demand-driven cell windows','reuse and invalidation','240 s title run to scene change'],'#a78bfa'),
  ('v0.5.0','Part 6','Adaptive memory management',['4 pressure states','admission and eviction','pressure drives policy'],'#34d399'),
  ('v0.6.0','Part 7','Adaptive Metal submission',['pressure-aware parts','one fence, order preserved','0 fence failures final run'],'#22d3ee'),
+ ('v0.6.1','Part 8','GPU sync & crash recovery',['submission state model','fences · deps · timeouts','L1–L4 recovery path'],'#f472b6'),
 ]
-x0=40; cy=235; cardw=210; gap=18
+x0=32; cy=235; cardw=176; gap=12
 s+=line(x0+10,cy-115,1170,cy-115,'#29415e',2)
 for i,(ver,part,title,items,col) in enumerate(mil):
     x=x0+i*(cardw+gap)
@@ -459,10 +460,10 @@ for i,(ver,part,title,items,col) in enumerate(mil):
     s+=txt(x+15,cy-27,title,13,TEXT,'700')
     for j,it in enumerate(items):
         s+=txt(x+15,cy+1+j*23,'· '+it,10.2,MUTED)
-    if part=='Part 7':
-        s+=rect(x+13,cy+94,cardw-26,26,'#0f2f3c',7,stroke=CYAN,sw=1)
-        s+=txt(x+cardw/2,cy+111,'CURRENT  ·  v0.6.0',9.6,CYAN,'700','middle')
-s+=txt(40,400,'Latest completed part: Part 7 (v0.6.0). Parts 8–10 are not included. Statistics and sources: docs/STATISTICS.md.',9.5,MUTED)
+    if part=='Part 8':
+        s+=rect(x+10,cy+94,cardw-20,26,'#0f2f3c',7,stroke=CYAN,sw=1)
+        s+=txt(x+cardw/2,cy+111,'CURRENT  ·  v0.6.1',9.2,CYAN,'700','middle')
+s+=txt(40,400,'Latest completed part: Part 8 (v0.6.1). Parts 9–10 are not included. Statistics and sources: docs/STATISTICS.md.',9.5,MUTED)
 s+='</svg>\n'
 open(f'{OUT}/roadmap.svg','w').write(s)
 

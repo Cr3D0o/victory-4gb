@@ -4,6 +4,118 @@ Notable changes to this tree. Versions follow semantic versioning; the
 workspace version is the version of `victory.exe`. Each milestone produces a
 semantic-versioned GitHub release with build artifacts.
 
+## [0.6.1] — 2026-12-31 — Part 8: GPU Synchronisation & Crash Recovery
+
+Previous tag is `v0.6.0`; the version moves to 0.6.1 (patch). Part 8 adds a
+bounded synchronisation tracker, cross-queue fence/dependency tracking,
+explicit fence failure handling, controlled timeout detection, recovery
+levels L1–L4, crash snapshots and copy-worker failure gating. No existing
+behaviour, environment variable or partition of Part 7 split submission
+changes. Parts 9–10 are not included.
+
+### Added
+
+- `crates/victory-gpu/src/sync.rs` (pure std, declared in `lib.rs`): unique
+  submission ids, queue registration/kinds, submission states
+  `CREATED/RECORDED/QUEUED/SUBMITTED/EXECUTING/COMPLETED/FAILED/CANCELLED/TIMED_OUT`,
+  validated transitions, dependency graph with producer/consumer ids,
+  missing-producer and cycle detection, cross-queue fence producers/waiters,
+  resource states `Allocated/Recorded/Queued/WaitingDependency/Executing/SafeToReclaim/Abandoned/Reclaimed`,
+  failure/cancel/stall/device-loss/shutdown propagation, timeout evaluation,
+  recovery history, throttled events, `diagnose` findings and a 4,096-byte
+  crash snapshot with bounded clipping. Soft timeout default 10,000 ms
+  (`VICTORY_SYNC_TIMEOUT_MS`), hard timeout default 60,000 ms
+  (`VICTORY_SYNC_HARD_TIMEOUT_MS`), hard clamped above soft. Only work
+  waiting on submissions, fences or queue state is hard-failed; long live GPU
+  execution gets soft warnings only.
+- `fence.rs`: each virtual fence gets a unique tracker key at creation (never
+  an object address); monotonic signal values (duplicate idempotent, stale
+  ignored, failed fences rejected with `E_FAIL`), explicit separate failure
+  state that never advances completion, `fail_all` waking all live event
+  waiters, pre- and post-wait failure checks, and bounded null-event waits
+  that check fence failure and device removal instead of spinning. Test
+  bound is 250 ms; production bound returns `E_FAIL`.
+- `queue.rs` and `queue/behind.rs`: queues register their kind; `execute`
+  refuses stalled/device-lost queues; `signal` records the producer queue and
+  rejects failed fences; `wait` records the consumer wait and rejects failed
+  fences/stalled queues; async-lane waits treat failed fences as met but skip
+  unusable queues, and drop held/joined work and signals for failed/stalled
+  queues.
+- `host.rs`: host direct queue and host internal fence are tracked with their
+  own ids; `Sent`/`Flight` carry the submission id; submission lifecycle is
+  recorded through `QUEUED`/`SUBMITTED` and completed on the synchronous path
+  or when a flight lands (`relay_land`/`settle`); host-list identities are
+  tracked as resources and released at completion. `wait_host_event` replaces
+  infinite host waits, checks fence failure/device removal in 1–50 ms slices,
+  logs slow waits and evaluates timeouts once a second without aborting on a
+  timeout alone. `Host::fail` captures the sync snapshot before
+  `device_lost`, marks the device lost, calls `fence::fail_all`, appends the
+  summary/snapshot to the existing reporter text and keeps the existing fatal
+  path.
+- `texture/ahead.rs`: upload-ahead copy batches are tracked on the copy queue
+  with their own fence key; a failed copy/commit/signal/wait marks the tracker
+  failed and the fence failed, does not call `finish` and does not mark the
+  texture `DONE`: it sets `ahead` back to `LISTED`, removes `ON_THEIR_WAY`,
+  releases bytes, wakes `LANDED` and lets the ordinary upload path run. Copy
+  event waits are bounded and check device removal.
+- `docs/GPU_SYNCHRONISATION.md`: architecture, state/fence/dependency design,
+  timeout rules, L1–L4 recovery, resource guarantees, Metal error limits,
+  crash diagnostics, deterministic tests, measured tracking overhead, GTA VI
+  status and known limits.
+
+### Tests
+
+- New `sync::tests` suite: 19 deterministic tests covering normal and multiple
+  queues, cross-queue dependencies, fence signal/wait and duplicate/stale
+  values, failed submission propagation, unsignaled fence detection, cycles
+  and missing producers, soft/hard queue timeout, resource lifetime,
+  split-submission ordering, device-failure simulation, runtime shutdown,
+  execution-only slow work, diagnostic throttling, bounded snapshot,
+  invalid transitions, progress timestamps and a 20,000-submission overhead
+  check. Under Wine debug the overhead test measured 400.95 ms total
+  (20.05 µs/submission); this is bookkeeping cost, not a frame-rate result.
+- Rerun under Wine: `sync::tests` 19, `fence::tests` 2, `queue::tests` 5,
+  `queue::behind::tests` 4, `submit::tests` 21 passed/1 ignored,
+  `host::submit_tests` 7, `host::late_tests` 4, `host::relay_tests` 4,
+  `host::tests` (descriptor skipped) 13, `mem::tests` 16 passed/1 ignored,
+  `indirect::tests::host_*` 9 passed/1 pre-existing ignored, `list::tests` 2,
+  `shadow::` 55 passed/2 ignored with `--test-threads=1` (its global memory
+  counters flake in parallel). Listed suites total **161 passed, 5 ignored, 0
+  failed**. A full parallel library run additionally hit pre-existing
+  Wine/D3DMetal failures (2 `descriptor::host::tests`, `pipeline::library`
+  rejected-blob, `resource` depth-twin root signature,
+  `root::tests::malformed_blobs_are_rejected_by_the_host`) and stalled in
+  unrelated virtual-memory/watch tests; those modules are untouched by Part
+  8 and the failing cases reproduce individually with D3DMetal/Wine errors.
+- No injected real Metal command-buffer failure test exists; simulated
+  tracker tests do not prove hardware recovery.
+
+### Known limitations
+
+- D3D12/D3DMetal does not expose Metal command-buffer status/NSError fields
+  directly; `MetalErrorInfo` fields exist and are recorded only when supplied
+  by a diagnostic layer, otherwise the available HRESULT/device-removed
+  reason and an explicit `none` are recorded.
+- No speculative Metal device reset or creation is implemented; Level 3
+  marks the device unavailable and Level 4 uses the existing crash reporter.
+- Host waits on a live, removed-device-free fence keep polling with warnings
+  after the hard threshold rather than aborting legitimately long GPU work.
+- The existing Part 7 atomic closed-command-list limit remains. The earlier
+  GTA VI `Unsignaled CrossQueueBarrier` label was not found in the repository
+  or saved logs, and Part 8 does not claim to resolve the old crash; the
+  earlier saved crash was Metal queue OutOfMemory followed by `0xc0000005`.
+- GTA VI direct launch of the final build (Wine D3DMetal, 180 s): stayed on
+  the startup screen at 30.0 fps, 13 draws/frame, 0 dropped frames, 0
+  failed fences (last window 124 requests, 154 parts, 0 failures,
+  124/124/0 fences), 26 cached shaders, 0 compile failures, ELEVATED
+  pressure, host 837 MB, GPU 512 MB, no Metal errors before timeout; no
+  Prestream, scene change or playable world. An earlier run before two final
+  tracking-order fixes reached a low-draw loading state under CRITICAL
+  pressure, hit Metal `MTL4CommandQueueErrorDomain` OutOfMemory at about
+  143 s and exited code 1; no `Unsignaled CrossQueueBarrier` or Elvora
+  device-lost diagnostic was logged. That Metal OOM is not delivered through
+  D3D12 and remains unfixed.
+
 ## [0.6.0] — 2026-12-30 — Part 7: Metal Command Submission Optimisation
 
 Version 0.5.0 is the previous tag; this tree has no v0.6.x tag or release, so

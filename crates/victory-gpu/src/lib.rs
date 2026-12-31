@@ -83,6 +83,7 @@ mod memory;
 mod shadow;
 #[cfg(windows)]
 mod submit;
+pub mod sync;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;

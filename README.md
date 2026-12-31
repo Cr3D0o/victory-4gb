@@ -1,9 +1,9 @@
 ![VIctory 4 GB — adaptive memory and GPU command submission](docs/images/banner.svg)
 
 <p>
-  <img src="docs/images/badge-version.svg" alt="version 0.6.0">
+  <img src="docs/images/badge-version.svg" alt="version 0.6.1">
   <img src="docs/images/badge-target.svg" alt="target 20 FPS">
-  <img src="docs/images/badge-tests.svg" alt="Part 7 suites: 131 passed">
+  <img src="docs/images/badge-tests.svg" alt="Part 8 suites: 161 passed">
   <img src="docs/images/badge-platform.svg" alt="Windows x64, Direct3D 12">
   <img src="docs/images/badge-license.svg" alt="GPL-3.0-or-later">
 </p>
@@ -23,15 +23,15 @@
 | Performance target | 20 FPS sustained | Not reached yet |
 | Dathi v17 release — route | 10.92 FPS · 1,743 frames / 159.62 s | RTX 3050 Laptop 4 GB, 14 Dec 2026 |
 | Dathi v17 release — stationary boat | 16.02 FPS · 4,042 frames / 252.24 s | Same run; 86/4,042 frames ≤50 ms |
-| Latest milestone | **v0.6.0 · Part 7** | Adaptive Metal command submission; commit `c39f1bd` |
+| Latest milestone | **v0.6.1 · Part 8** | GPU synchronisation, cross-queue reliability and crash recovery |
 | Final 240 s GTA VI run | 26,836 requests · 39,337 parts · 0 failures | Startup screen; no playable world |
 | Submission benchmark (CRITICAL) | 6.2 KiB max estimated payload vs 100.0 KiB static | Estimate, not wired memory; 32 calls, 3,223 µs wall |
-| Repository size | 11 packages · 232 Rust files · 212,177 lines | 9 library crates + app + xtask; 1,260 `#[test]` attributes; see [code_stats.csv](docs/data/code_stats.csv) |
-| Verified Part 7 suites | 131 passed · 5 ignored · 0 failed | Plus 2 pre-existing unrelated Wine descriptor failures |
+| Repository size | 11 packages · 233 Rust files · 216,411 lines | 9 library crates + app + xtask; 1,279 `#[test]` attributes; see [code_stats.csv](docs/data/code_stats.csv) |
+| Verified Part 8 suites | 161 passed · 5 ignored · 0 failed | Plus pre-existing unrelated Wine/D3DMetal failures; see [test_results.csv](docs/data/test_results.csv) |
 
 ## Pick the right branch
 
-You are reading **`codex/fps20-4gb`**. This branch includes the live monitor, the updated window title, adaptive memory (Part 6) and adaptive GPU submission (Part 7). The game build and the companion dashboard have independent versions.
+You are reading **`codex/fps20-4gb`**. This branch includes the live monitor, the updated window title, adaptive memory (Part 6), adaptive GPU submission (Part 7) and GPU synchronisation/recovery (Part 8). The game build and the companion dashboard have independent versions.
 
 | Branch | Purpose |
 | --- | --- |
@@ -103,6 +103,12 @@ This run alternated four configurations using `VICTORY_AB=6,VICTORY_RELAY_EACH,V
 
 FPS rows for this section, including capture and six-cycle A/B phase means, are in [`docs/data/fps_benchmarks.csv`](docs/data/fps_benchmarks.csv). GPU command timing components are in [`docs/data/gpu_command_breakdown.csv`](docs/data/gpu_command_breakdown.csv).
 
+## Part 8 · GPU synchronisation and crash recovery (v0.6.1)
+
+Part 8 adds a bounded, pure-std sync tracker (`crates/victory-gpu/src/sync.rs`) for every host submission, queue kind, dependency, fence, resource and recovery action. Submission states are `CREATED → RECORDED → QUEUED → SUBMITTED → EXECUTING → COMPLETED`, with explicit terminal `FAILED`, `CANCELLED` and `TIMED_OUT`; invalid transitions are rejected and diagnosed. Host submissions, title queue waits/signals, async-lane work and upload-ahead copy batches are linked through queue ids and unique fence keys. Virtual fences use unique keys (never recycled addresses), accept only monotonic values, treat duplicates idempotently and ignore stale signals; failure is stored separately, never advances completion, wakes CPU waiters and makes `SetEventOnCompletion`/`Signal` return `E_FAIL`. Host and copy-worker waits replace infinite waits with bounded slices that check fence failure and device removal. Soft timeout is 10 s (`VICTORY_SYNC_TIMEOUT_MS`) and hard timeout 60 s (`VICTORY_SYNC_HARD_TIMEOUT_MS`): only work waiting on dependencies, fences or queue state hard-fails and stalls; live GPU execution gets slow warnings. Recovery is L1 isolated submission failure with dependent/fence propagation, L2 queue stall with held/async work dropped and no unsafe resume, L3 device loss with new work refused and waiters failed when completion is unknown (`resume_queue` and device creation refuse; no Metal reset), and L4 fatal host failure with a bounded 4 KiB crash snapshot written before marking the device lost. Resources referenced by GPU work are `Abandoned`, not reclaimed, until confirmed completion or device termination; `reclaim_resource` refuses live or unknown ownership. The upload-ahead copy worker no longer calls `finish` on failure, so a failed copy cannot mark an upload `DONE`. Full design, limits, tests and measured overhead are in [`docs/GPU_SYNCHRONISATION.md`](docs/GPU_SYNCHRONISATION.md).
+
+**Proven vs simulated:** 19 deterministic tracker tests use simulated queues/fences/failures and prove state-machine, ordering, propagation, timeout and bound logic, not Metal hardware recovery. Real path checks are the existing host/queue/fence integration tests and any Wine D3DMetal launch. The string `Unsignaled CrossQueueBarrier` was not found in the repository or saved logs; the saved earlier crash was `MTL4CommandQueueErrorDomain` Metal queue OutOfMemory then `0xc0000005`. Part 7's final 240 s run stayed on the startup screen (26,836 requests, 0 failed fences, one flight in the air at timeout). **Part 8 GTA VI direct launch (final build, 180 s, Wine D3DMetal, Apple M3 8 GB):** stayed on the startup screen at 30.0 fps and 13 draws/frame with 0 dropped frames, 0 failed fences (last diagnostic window: 124 requests, 154 parts, 0 failures, 124/124/0 fences), 26 shaders from cache, 0 compile failures, pressure ELEVATED (3 transitions), accounted host 837 MB (textures 797 MB, shadow 40 MB) and GPU 512 MB; no Metal error appeared before the timeout. It did not reach Prestream, a scene change or a playable world. An earlier run before two final tracking-order fixes reached a low-draw loading state under CRITICAL pressure and hit the same Metal `MTL4CommandQueueErrorDomain` OutOfMemory at about 143 s, then exited with code 1; it logged no `Unsignaled CrossQueueBarrier` and no Elvora device-lost diagnostic. D3DMetal does not deliver that Metal OOM error through D3D12, so it remains unfixed. Part 8 does not claim to fix the old crash or world loading; see [`docs/RELEASE_STATUS.md`](docs/RELEASE_STATUS.md).
+
 ## Part 7 · Adaptive Metal command submission (v0.6.0)
 
 ![Adaptive memory to command submission pipeline](docs/images/architecture.svg)
@@ -158,7 +164,7 @@ Benchmark values are in [`adaptive_memory_benchmark.csv`](docs/data/adaptive_mem
 
 ## Roadmap and earlier technical work
 
-![Milestones from Part 3 to Part 7](docs/images/roadmap.svg)
+![Milestones from Part 3 to Part 8](docs/images/roadmap.svg)
 
 - **Part 5 · demand-driven 4 MiB shadow windows.** Large title buffers (≥16 MiB) are not copied whole to the host. Ranges are served by 4 MiB cell windows (`VICTORY_WINDOW_KB` sets a finer grid): an ask inside one cell takes that cell, a cross-cell ask takes a contiguous span or a cached window that holds it, and unaligned/partial asks reuse the smallest cached window that holds them. Root views stay in their cell or an existing window and never copy the buffer whole. New windows supersede only cached windows they wholly contain; windows are reused while held, invalidated on unregister and retired through the submission watermark. Tests and measurements are in [`docs/architecture.md`](docs/architecture.md#shadow-memory).
 - **Part 4 · shadow memory accounting.** Separates logical size from allocated host capacity and counts whole copies, range asks, windows materialised/reused/invalidated and released bytes. Small buffers keep whole copies; large buffers use windows.
@@ -168,11 +174,11 @@ Benchmark values are in [`adaptive_memory_benchmark.csv`](docs/data/adaptive_mem
 
 ## Repository at a glance
 
-![Repository at a glance: Rust lines by crate and Part 7 test suites](docs/images/codebase-dashboard.svg)
+![Repository at a glance: Rust lines by crate and Part 8 test suites](docs/images/codebase-dashboard.svg)
 
-Measured from the v0.6.0 tree with the docs refresh: 11 workspace packages (9 library crates, the `victory` app and `xtask`), 232 Rust files, 212,177 lines of Rust and 1,260 `#[test]` attributes. `victory-gpu` is the largest package (101 files, 115,573 lines, 580 test attributes), followed by `victory-shader` (44 files, 52,048 lines) and `victory-hle` (36 files, 23,978 lines). Full counts: [`code_stats.csv`](docs/data/code_stats.csv).
+Measured from the v0.6.1 tree with the docs refresh: 11 workspace packages (9 library crates, the `victory` app and `xtask`), 233 Rust files, 216,411 lines of Rust and 1,279 `#[test]` attributes. `victory-gpu` is the largest package (102 files, 119,807 lines, 599 test attributes), followed by `victory-shader` (44 files, 52,048 lines) and `victory-hle` (36 files, 23,978 lines). Full counts: [`code_stats.csv`](docs/data/code_stats.csv).
 
-Part 7 verification under Wine (`test_results.csv`): **131 passed, 5 ignored, 0 failed** across the listed suites: `submit::tests` 21 passed/1 ignored benchmark (20 planner/policy unit tests + one device test for actual call counts under forced limits and real CRITICAL pressure, copy order, fence completion, empty call and list reuse), `host::submit_tests` 7, `mem::tests` 8/1 ignored, `queue::tests` 5, `fence::tests` 2, `indirect::tests::host_*` 9/1 pre-existing ignored, indirect stats 1, `host::late_tests` 4, `host::relay_tests` 4, `shadow::` 55/2 ignored, `list::tests` 2, `host::tests` 13 with descriptor tests skipped. Library compilation and clippy pass with 0 warnings; `submit.rs` is rustfmt-clean. Two untouched `descriptor::host::tests` cases fail on Wine (`left: None, right: None`, view cache) and are unrelated to submission. No injected failed-intermediate-part test was possible because `ExecuteCommandLists` returns no error code; fatal fence/event/wait paths were reviewed and call `host::fail`.
+Part 8 verification under Wine (`test_results.csv`): **161 passed, 5 ignored, 0 failed** across the listed suites: `sync::tests` 19, `fence::tests` 2, `queue::tests` 5, `queue::behind::tests` 4, `submit::tests` 21/1 ignored, `host::submit_tests` 7, `host::late_tests` 4, `host::relay_tests` 4, `host::tests` 13 with descriptor tests skipped, `mem::tests` 16/1 ignored, `indirect::tests::host_*` 9/1 pre-existing ignored, `list::tests` 2, `shadow::` 55/2 ignored with `--test-threads=1`. Library compilation and clippy pass with 0 warnings. The full parallel library run additionally hit pre-existing Wine/D3DMetal failures in `descriptor::host::tests` (2), `pipeline::library` rejected-blob, `resource` depth-twin root signature and `root::tests::malformed_blobs_are_rejected_by_the_host`; those modules are untouched by Part 8 and reproduce individually. It also stalled in unrelated virtual-memory/watch tests; those pass individually. `sync::tests` uses simulated queues/fences/failures, not hardware fault injection.
 
 ## Data and images
 
@@ -242,11 +248,11 @@ cargo build --locked --profile diag -p victory --features diagnostics
 
 Faces can still render black, some materials arrive late and interior lighting is incomplete. The 4 GB profile omits rays that cannot be resolved on this path. Dathi v17 translates the previously failing decal relocation program on the tested Wave32 path; this does not establish complete compatibility with every title shader. Loading and scene changes can cause long stalls. Some distant shoreline reflections have rectangular edges. Character clothing and tattoos can show the wrong material during a scene change.
 
-Part 7 limits: a single closed command list is atomic at submission time, so a list above the device limit can still produce `IOGPUCommandDescriptor::prepare required > max`; recording-time splitting is not implemented. Resource refs count entries, not bytes of large copies/uploads. Peak Metal wired memory is not measurable through D3D12/D3DMetal; estimated payload is clearly labelled and never reported as measured wired memory. Policy thresholds come from Part 5 baseline sizes and benchmarked commit/wait overhead, not measured descriptor memory. Under CRITICAL, one-run calls and late-flight drains add commit/wait overhead. Parts 8–9 (fence-failure and cross-queue recovery) are not implemented. Neither 240 s Part 7 GTA VI run reached a playable world.
+Part 7 limits: a single closed command list is atomic at submission time, so a list above the device limit can still produce `IOGPUCommandDescriptor::prepare required > max`; recording-time splitting is not implemented. Resource refs count entries, not bytes of large copies/uploads. Peak Metal wired memory is not measurable through D3D12/D3DMetal; estimated payload is clearly labelled and never reported as measured wired memory. Policy thresholds come from Part 5 baseline sizes and benchmarked commit/wait overhead, not measured descriptor memory. Under CRITICAL, one-run calls and late-flight drains add commit/wait overhead. Part 8 limits: no Metal device reset or re-creation, Metal command-buffer NSError fields are optional and filled only when the backend supplies them, a live device with a genuinely hung fence keeps warning and waiting, and the tracker adds about 20.05 µs per submission in a Wine debug build (bookkeeping only, not a frame-time result). Neither Part 7 240 s GTA VI run reached a playable world. The Part 9–10 dashboard and final optimisation milestone are not implemented.
 
 ## Release status
 
-The latest version is **0.6.0** (Part 7). The code is tagged `v0.6.0` at commit `c39f1bd`; this documentation refresh follows on `codex/fps20-4gb`. GitHub publication is **blocked** by repository permissions: branch and tag pushes return HTTP 403 (`remote: Permission to Dathinel/victory-4gb.git denied to Cr3D0o.`). Release creation also stops because tag `v0.6.0` exists only locally. No v0.6.0 release URL or remote download exists yet. Local artifact path, rebuilt archive hash, release title and error details are in [`docs/RELEASE_STATUS.md`](docs/RELEASE_STATUS.md).
+The latest version is **0.6.1** (Part 8). GitHub publication is **blocked** by repository permissions: branch and tag pushes return HTTP 403 (`remote: Permission to Dathinel/victory-4gb.git denied to Cr3D0o.`), so no remote v0.6.1 release URL or download exists yet. Commit, tag, local artifact path, archive hash and release title are in [`docs/RELEASE_STATUS.md`](docs/RELEASE_STATUS.md).
 
 ## Contributing
 

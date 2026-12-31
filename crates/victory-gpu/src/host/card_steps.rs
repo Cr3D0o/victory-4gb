@@ -1164,6 +1164,7 @@ mod tests {
     fn texture_writers() -> Vec<Writer> {
         writers(&[Late::Run(Flight {
             number: 1,
+            submission: None,
             fence: 1,
             lists: Vec::new(),
             order: Vec::new(),

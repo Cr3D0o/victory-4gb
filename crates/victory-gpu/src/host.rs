@@ -1275,6 +1275,29 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn metal_limits_report_measured_budget_and_unavailable_descriptor_bytes() {
+        let limits = super::MetalLimits::from_groups(Some([
+            [5461 << 20, 2048 << 20, 1024 << 20, 0],
+            [8192 << 20, 0, 4096 << 20, 0],
+        ]));
+        assert_eq!(limits.max_wired, Some(5461 << 20));
+        assert_eq!(limits.current_wired, Some(2048 << 20));
+        assert_eq!(limits.descriptor_bytes, None, "D3DMetal does not expose descriptor memory");
+        let line = limits.line();
+        for part in [
+            "maxWired 5461 MiB",
+            "currentWired 2048 MiB",
+            "descriptorBytes unavailable",
+            "DXGI local Budget",
+        ] {
+            assert!(line.contains(part), "missing {part:?} in {line:?}");
+        }
+        let none = super::MetalLimits::from_groups(None);
+        assert!(none.line().contains("maxWired unavailable"));
+        assert!(none.line().contains("descriptorBytes unavailable"));
+    }
+
+    #[test]
     fn memory_words_shows_ram_and_swap_in_gb() {
         assert_eq!(super::memory_words(4096, 8192, 0, 0), "RAM 4.0/8.0 GB");
         assert_eq!(super::memory_words(7475, 8191, 4608, 7168), "RAM 7.3/8.0 GB · swap 4.5/7.0 GB");
@@ -2898,6 +2921,16 @@ fn late_stage() -> u8 {
     static STAGE: OnceLock<u8> = OnceLock::new();
     *STAGE.get_or_init(|| {
         if std::env::var_os("VICTORY_GPU_TIMING").is_some_and(|v| v != "batch") {
+            return 0;
+        }
+        // Stage 2 places title memory itself in the card's view, so no
+        // flight may still read it while the title writes it (see
+        // `crate::inplace`). Turn the late wait and its relay off rather
+        // than combine them, and say so in the log.
+        if crate::inplace::level() >= 2 {
+            tracing::warn!(
+                "VICTORY_INPLACE=2: late wait and its relay are off so title memory in place cannot race an unrun flight"
+            );
             return 0;
         }
         match std::env::var("VICTORY_LATE_WAIT").as_deref() {
@@ -9952,18 +9985,20 @@ impl Meter {
             self.logged = now;
             let interval_frames = std::mem::take(&mut self.interval_frames);
             let interval_us = interval.as_micros();
+            // Include the system's card count and the measured Metal wired
+            // limits in release builds at the five-second boundary. Keep the
+            // one-second pulses cheap.
+            if let Some(host) = host() {
+                #[cfg(not(feature = "diagnostics"))]
+                host.log_video_memory("at the monitor summary");
+                host.log_metal_limits("at the monitor summary");
+            }
+            crate::cardmem::report("at the monitor summary");
             let mut spacing = self.spacing.as_mut().map(spacing::Spacing::report).unwrap_or_default();
             if self.spacing.is_some() {
                 self.textures.append(&mut spacing);
                 #[cfg(feature = "diagnostics")]
                 self.omissions.append(&mut spacing);
-                // Include DXGI residency headroom in release builds at the
-                // five-second boundary. Keep the one-second pulses cheap.
-                #[cfg(not(feature = "diagnostics"))]
-                if let Some(host) = host() {
-                    host.log_video_memory("at the monitor summary");
-                }
-                crate::cardmem::report("at the monitor summary");
             }
             let totals = crate::draw::recorded_commands();
             let commands: [u64; 3] = std::array::from_fn(|i| totals[i].wrapping_sub(self.recorded[i]));
@@ -10461,6 +10496,7 @@ impl Host {
             None => window(width, height)?,
         };
         self.log_video_memory("right before the swap chain is made");
+        self.log_metal_limits("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
@@ -10484,6 +10520,7 @@ impl Host {
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
+            self.log_metal_limits("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
                 width,
@@ -10548,6 +10585,54 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         .fold(state, |s, &(_, _, bits)| s & !bits)
 }
 
+/// The Metal memory figures that can be measured through D3D12/D3DMetal.
+///
+/// `max_wired` and `current_wired` are the DXGI local segment's Budget and
+/// CurrentUsage. On Apple Silicon under D3DMetal, Budget equals
+/// `MTLDevice.recommendedMaxWorkingSetSize` (verified on this 8 GB Mac:
+/// 5,726,633,984 bytes = 5461 MiB). CurrentUsage is the driver's card in use,
+/// not a per-process `MTLDevice.currentAllocatedSize`. D3DMetal exposes no
+/// Metal descriptor-memory query, so `descriptor_bytes` stays `None` and is
+/// reported as unavailable, never as a made-up number.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MetalLimits {
+    pub(crate) max_wired: Option<u64>,
+    pub(crate) current_wired: Option<u64>,
+    pub(crate) available: Option<u64>,
+    pub(crate) shared_budget: Option<u64>,
+    pub(crate) descriptor_bytes: Option<u64>,
+}
+
+impl MetalLimits {
+    pub(crate) fn from_groups(groups: Option<[[u64; 4]; 2]>) -> Self {
+        match groups {
+            Some([own, shared]) => Self {
+                max_wired: Some(own[0]),
+                current_wired: Some(own[1]),
+                available: Some(own[2]),
+                shared_budget: Some(shared[0]),
+                descriptor_bytes: None,
+            },
+            None => Self::default(),
+        }
+    }
+
+    pub(crate) fn line(&self) -> String {
+        match (self.max_wired, self.current_wired) {
+            (Some(max), Some(current)) => format!(
+                "Metal wired-memory capabilities (Part 9): maxWired {} MiB ({} bytes; DXGI local Budget, equals MTLDevice.recommendedMaxWorkingSetSize under D3DMetal); currentWired {} MiB ({} bytes; DXGI local CurrentUsage, driver card use not per-process currentAllocatedSize); {} MiB available for reservation; shared budget {} MiB; descriptorBytes unavailable (not exposed by D3DMetal)",
+                max >> 20,
+                max,
+                current >> 20,
+                current,
+                self.available.unwrap_or(0) >> 20,
+                self.shared_budget.unwrap_or(0) >> 20
+            ),
+            _ => "Metal wired-memory capabilities (Part 9): maxWired unavailable (no DXGI local query); currentWired unavailable; descriptorBytes unavailable (not exposed by D3DMetal)".to_owned(),
+        }
+    }
+}
+
 impl Host {
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
@@ -10610,6 +10695,16 @@ impl Host {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
         Some([all(&own), all(&shared)])
+    }
+
+    /// The measured Metal-visible limits from the platform query.
+    pub(crate) fn metal_limits(&self) -> MetalLimits {
+        MetalLimits::from_groups(self.video_memory_groups())
+    }
+
+    /// Logs the measured Metal limits and the unavailable descriptor query.
+    pub(crate) fn log_metal_limits(&self, when: &str) {
+        tracing::info!(when, "{}", self.metal_limits().line());
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.

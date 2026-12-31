@@ -222,6 +222,10 @@ pub(crate) mod stats {
         pub(crate) live_copies: u64,
         /// Their allocated host capacity now (sum of their buffer widths).
         pub(crate) live_allocated: u64,
+        /// Highest allocated host capacity seen since the process started.
+        pub(crate) peak_allocated: u64,
+        /// Largest single shadow buffer allocation since the process started.
+        pub(crate) largest_allocated: u64,
     }
 
     impl Stats {
@@ -245,7 +249,7 @@ pub(crate) mod stats {
             format!(
                 "shadow memory: {} title buffers newly served by ranges; now {} KiB logical served by ranges of {} KiB registered; \
                  {} whole copies made ({} KiB allocated); {} range asks of range-served buffers, {} windows materialised ({} KiB allocated), \
-                 {} window hits reused, {} invalidated ({} KiB); {} KiB released; {} allocation failures; live shadow buffers {} ({} KiB allocated, not resident); \
+                 {} window hits reused, {} invalidated ({} KiB); {} KiB released; {} allocation failures; live shadow buffers {} ({} KiB allocated, not resident); peak allocated {} KiB; largest single allocation {} KiB; \
                  {} requests asked {} KiB, {} cross-window ({} spans, {} KiB contiguous), {} cell hits, {} cell misses; \
                  {} KiB copied from title memory; {} active windows cached in the table; {} slot buffers reused ({} KiB), {} KiB pooled in {} buffers",
                 self.range_buffers,
@@ -263,6 +267,8 @@ pub(crate) mod stats {
                 self.alloc_failed,
                 self.live_copies,
                 self.live_allocated >> 10,
+                self.peak_allocated >> 10,
+                self.largest_allocated >> 10,
                 self.window_asks,
                 self.asked_bytes >> 10,
                 self.cross_window,
@@ -318,6 +324,8 @@ pub(crate) mod stats {
             range_logical_bytes: LOGICAL_RANGES.load(Relaxed),
             live_copies: super::LIVE[0].load(Relaxed),
             live_allocated: super::ALLOCATED.load(Relaxed),
+            peak_allocated: super::PEAK_ALLOCATED.load(Relaxed),
+            largest_allocated: super::LARGEST_ALLOC.load(Relaxed),
         }
     }
 }
@@ -3080,6 +3088,9 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 /// Allocated host capacity of the copies and windows alive (bytes).
 static ALLOCATED: AtomicU64 = AtomicU64::new(0);
+/// High-water marks since the process started (bytes).
+static PEAK_ALLOCATED: AtomicU64 = AtomicU64::new(0);
+static LARGEST_ALLOC: AtomicU64 = AtomicU64::new(0);
 
 impl Drop for Shadow {
     fn drop(&mut self) {
@@ -3593,6 +3604,122 @@ pub(crate) fn evict_pressure(max_idle_ms: u64, any_age: bool, most: usize) -> (u
     (n, bytes)
 }
 
+/// Pressure eviction of whole copies of title buffers (Part 9): up to
+/// `most` copies, least recently used first, that nothing holds or needs:
+/// - the entry in the buffer table is their only owner (`strong_count == 1`)
+///   and only they hold their buffer (`host::references == 1`);
+/// - no shader writes are pending and no before-snapshot exists;
+/// - not invalidated and not in place (an in-place buffer owns no host
+///   allocation);
+/// - not used for `max_idle_ms` (time only: at seconds per frame a world-load
+///   frame must still let go of copies used earlier in that same frame).
+///
+/// The copy is taken out of the buffer table, marked invalidated and retired
+/// through the submission watermark; the next ask makes a fresh copy from
+/// the title's current memory (or a window, under pressure). Dirty copies
+/// are never evicted, so shader writes are never lost.
+pub(crate) fn evict_whole_pressure(max_idle_ms: u64, most: usize) -> (u64, u64) {
+    if most == 0 {
+        return (0, 0);
+    }
+    let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    {
+        let Ok(mut map) = BUFFERS.try_write() else {
+            return (0, 0);
+        };
+        let mut pick: Vec<(u64, (u64, usize))> = Vec::new();
+        for (key, entry) in map.iter() {
+            let Some(s) = &entry.shadow else {
+                continue;
+            };
+            if s.place.is_some()
+                || s.invalidated.load(Ordering::Relaxed)
+                || Arc::strong_count(s) != 1
+                || crate::host::references(&s.buffer) != 1
+                || dirty_without_writeback(s)
+            {
+                continue;
+            }
+            let used = s.used.load(Ordering::Relaxed);
+            if !crate::host::long_ago(used, max_idle_ms, 0) {
+                continue;
+            }
+            if seen.insert(Arc::as_ptr(s) as usize) {
+                pick.push((used, *key));
+            }
+        }
+        pick.sort_unstable_by_key(|&(used, key)| (used, key));
+        pick.truncate(most);
+        for (_, key) in pick {
+            if let Some(s) = map.get_mut(&key).and_then(|entry| entry.shadow.take()) {
+                gone.push(s);
+            }
+        }
+    }
+    let mut bytes = 0u64;
+    for shadow in &gone {
+        shadow.invalidated.store(true, Ordering::Relaxed);
+        stats::invalidated(shadow.len);
+        bytes = bytes.saturating_add(shadow.len);
+    }
+    let n = gone.len() as u64;
+    for shadow in gone {
+        // The table was its only owner and nothing else held its buffer
+        // (checked under the table lock): no list, slot, refresh or flight
+        // names it. Let the allocation go now instead of waiting out the
+        // submission burial lag, which a long world-load frame cannot outlast.
+        if Arc::strong_count(&shadow) == 1 && crate::host::references(&shadow.buffer) == 1 {
+            drop(shadow);
+        } else {
+            retire_window(shadow);
+        }
+    }
+    if n > 0 {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let now = crate::host::now_ms();
+        let last = SAID.load(Ordering::Relaxed);
+        if now >= last + 1_000 && SAID.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            tracing::info!(
+                "pressure eviction: {} whole host copies of title buffers let go ({} KiB), least recently used first, idle at least {} ms",
+                n,
+                bytes >> 10,
+                max_idle_ms,
+            );
+        }
+    }
+    (n, bytes)
+}
+
+/// Before a slow lookup may make a whole copy, under pressure let go of
+/// whole copies nothing has used for the state's idle time (at most once
+/// every 50 ms, so the scan is not on every lookup).
+fn maybe_evict_whole() {
+    let policy = crate::mem::policy();
+    let Some(idle_ms) = policy.whole_evict_idle_ms else {
+        return;
+    };
+    if policy.whole_evict_most == 0 {
+        return;
+    }
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    if now < last + 50 || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let _ = evict_whole_pressure(idle_ms, policy.whole_evict_most);
+}
+
+/// A whole copy was used now (`find`/`find_view`); keeps it out of the
+/// pressure eviction's least-recently-used list while the title draws it.
+fn touch(shadow: &Shadow) {
+    let now = crate::host::moment();
+    if shadow.used.load(Ordering::Relaxed) != now {
+        shadow.used.store(now, Ordering::Relaxed);
+    }
+}
+
 /// Windows cached in the window table now, and their logical bytes (each
 /// copy once: a window may stand under several keys).
 pub(crate) fn cached_windows() -> (u64, u64) {
@@ -3736,6 +3863,8 @@ impl Shadow {
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         ALLOCATED.fetch_add(capacity, Ordering::Relaxed);
+        PEAK_ALLOCATED.fetch_max(ALLOCATED.load(Ordering::Relaxed), Ordering::Relaxed);
+        LARGEST_ALLOC.fetch_max(capacity, Ordering::Relaxed);
         Shadow {
             landings: Mutex::default(),
             landing: Default::default(),
@@ -5990,6 +6119,7 @@ fn decide(key: (u64, usize), entry: &mut Entry) -> Option<Served> {
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
+        touch(&shadow);
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
@@ -5998,6 +6128,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
             Some((_, Entry { shadow: Some(shadow), .. })) => {
+                touch(shadow);
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
@@ -6021,6 +6152,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             }
         }
     }
+    maybe_evict_whole();
     let mut map = buffers();
     let key = map
         .range(..=(address, usize::MAX))
@@ -6035,7 +6167,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let parent = Some((key.1, key.0));
     let entry = map.get_mut(&key)?;
     match decide(key, entry)? {
-        Served::Whole(shadow) => Some(shadow),
+        Served::Whole(shadow) => {
+            touch(&shadow);
+            Some(shadow)
+        }
         Served::Windows => {
             drop(map);
             stats::range_ask();
@@ -6066,6 +6201,7 @@ fn window_of_view(parent: Option<(usize, u64)>, address: u64, buffer_end: u64, s
 pub(crate) fn find_view(address: u64, len: u64, start: u64, bytes: u64) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
+        touch(&shadow);
         return Some(shadow);
     }
     let buffer_end = address.checked_add(len)?;
@@ -6074,6 +6210,7 @@ pub(crate) fn find_view(address: u64, len: u64, start: u64, bytes: u64) -> Optio
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= buffer_end) {
             Some((_, Entry { shadow: Some(shadow), .. })) => {
+                touch(shadow);
                 if quick {
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
                 }
@@ -6092,6 +6229,7 @@ pub(crate) fn find_view(address: u64, len: u64, start: u64, bytes: u64) -> Optio
             }
         }
     }
+    maybe_evict_whole();
     let mut map = buffers();
     let key = map
         .range(..=(address, usize::MAX))
@@ -6106,7 +6244,10 @@ pub(crate) fn find_view(address: u64, len: u64, start: u64, bytes: u64) -> Optio
     let parent = Some((key.1, key.0));
     let entry = map.get_mut(&key)?;
     match decide(key, entry)? {
-        Served::Whole(shadow) => Some(shadow),
+        Served::Whole(shadow) => {
+            touch(&shadow);
+            Some(shadow)
+        }
         Served::Windows => {
             drop(map);
             stats::range_ask();
@@ -6974,6 +7115,8 @@ mod shadow_memory_tests {
             range_logical_bytes: 4096 << 20,
             live_copies: 5,
             live_allocated: 17 << 20,
+            peak_allocated: 20 << 20,
+            largest_allocated: 12 << 20,
         };
         assert!(s.any());
         let line = s.line();
@@ -6985,6 +7128,7 @@ mod shadow_memory_tests {
             "1024 KiB released",
             "1 allocation failures",
             "live shadow buffers 5 (17408 KiB allocated, not resident)",
+            "peak allocated 20480 KiB; largest single allocation 12288 KiB",
             "11 requests asked 6144 KiB, 2 cross-window (1 spans, 8192 KiB contiguous), 3 cell hits, 1 cell misses",
             "12288 KiB copied from title memory",
             "7 active windows cached in the table",
@@ -7695,6 +7839,53 @@ mod shadow_memory_tests {
             assert_eq!(s.whole_made, 0, "no whole copy under HIGH");
             assert_eq!(s.materialised, 1);
         }
+        unregister(RES, start);
+        crate::host::retire_all();
+        slot_pool_clear();
+        free_memory(mem);
+    }
+
+    /// Part 9: a whole copy unused for the pressure state's idle time is let
+    /// go (unless held, dirty or in place) and a later ask makes a fresh copy
+    /// of the title's current memory; an in-use Arc protects it.
+    #[test]
+    fn pressure_evicts_idle_whole_copies_and_remakes_them_fresh() {
+        if host().is_none() || whole_buffers() {
+            return;
+        }
+        let _critical = crate::mem::force_pressure(Some(crate::mem::Pressure::Critical));
+        let len = 1usize << 20;
+        let mem = title_memory(len, 23);
+        let start = mem as u64;
+        const RES: usize = 0x4c8f_6104;
+        register(RES, start, len as u64);
+        let _ = stats::take();
+        let first = find(start, 0x1000).expect("a whole copy");
+        assert!(!first.window, "a 1 MiB buffer is copied whole under CRITICAL");
+        let first_ptr = Arc::as_ptr(&first);
+        let weak = Arc::downgrade(&first);
+        // Held by the CPU: the pressure pass must leave it alone.
+        assert_eq!(evict_whole_pressure(0, 64), (0, 0), "a held whole copy is not evicted");
+        assert!(weak.upgrade().is_some());
+        drop(first);
+        let (went, bytes) = evict_whole_pressure(0, 64);
+        assert_eq!((went, bytes), (1, len as u64), "an idle unheld whole copy is let go");
+        crate::host::retire_all();
+        assert!(weak.upgrade().is_none(), "the evicted copy is gone once the watermark passes");
+        assert!(peek(start, 0x1000).is_none(), "the buffer table has no copy now");
+        // The title changed its bytes while no copy existed: a new whole copy
+        // is made, not the invalidated one, with the current contents.
+        // SAFETY: our title allocation, byte 0x40 inside it.
+        unsafe { *(mem as *mut u8).add(0x40) = 0xA7 };
+        let _ = stats::take();
+        let again = find(start + 0x40, 0x10).expect("a fresh whole copy");
+        assert!(!again.window);
+        assert_ne!(Arc::as_ptr(&again), first_ptr);
+        assert!(again.update(start as usize, len) > 0, "the new copy takes the title's bytes");
+        // SAFETY: the copy holds the buffer's bytes; 0x40 is inside them.
+        assert_eq!(unsafe { *again.data.add(0x40) }, 0xA7, "the fresh copy has the title's current bytes");
+        assert_eq!(stats::take().whole_made, 1);
+        drop(again);
         unregister(RES, start);
         crate::host::retire_all();
         slot_pool_clear();

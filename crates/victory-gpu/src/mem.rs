@@ -608,6 +608,12 @@ pub(crate) struct Policy {
     pub(crate) evict_after_ms: Option<u64>,
     /// The most windows one sweep evicts.
     pub(crate) evict_most: usize,
+    /// `None`: whole copies of title buffers are kept for the buffer's
+    /// life; `Some(ms)`: a whole copy unused for `ms` and held by no list,
+    /// slot or pending shader write may be let go (`shadow::evict_whole_pressure`).
+    pub(crate) whole_evict_idle_ms: Option<u64>,
+    /// The most whole copies one pressure eviction pass lets go.
+    pub(crate) whole_evict_most: usize,
     /// Drop all empty texture and staging pool blocks on each sweep.
     pub(crate) trim_pools: bool,
     /// Command-submission sizing for this state (Part 7).
@@ -621,6 +627,8 @@ pub(crate) fn policy_for(state: Pressure) -> Policy {
             slot_pool_most: 8,
             evict_after_ms: None,
             evict_most: 0,
+            whole_evict_idle_ms: None,
+            whole_evict_most: 0,
             trim_pools: false,
             submission: Submission {
                 runs: 0,
@@ -635,6 +643,8 @@ pub(crate) fn policy_for(state: Pressure) -> Policy {
             slot_pool_most: 4,
             evict_after_ms: Some(8_000),
             evict_most: 8,
+            whole_evict_idle_ms: Some(3_000),
+            whole_evict_most: 64,
             trim_pools: false,
             submission: Submission {
                 runs: 0,
@@ -649,6 +659,8 @@ pub(crate) fn policy_for(state: Pressure) -> Policy {
             slot_pool_most: 2,
             evict_after_ms: Some(1_500),
             evict_most: 16,
+            whole_evict_idle_ms: Some(1_000),
+            whole_evict_most: 128,
             trim_pools: false,
             submission: Submission {
                 runs: 0,
@@ -663,6 +675,8 @@ pub(crate) fn policy_for(state: Pressure) -> Policy {
             slot_pool_most: 0,
             evict_after_ms: Some(0),
             evict_most: 32,
+            whole_evict_idle_ms: Some(200),
+            whole_evict_most: 256,
             trim_pools: true,
             submission: Submission {
                 runs: 1,
@@ -945,6 +959,8 @@ static RECLAIM_CALLS: AtomicU64 = AtomicU64::new(0);
 static RECLAIM_FAILED: AtomicU64 = AtomicU64::new(0);
 static EVICTED_WINDOWS: AtomicU64 = AtomicU64::new(0);
 static EVICTED_BYTES: AtomicU64 = AtomicU64::new(0);
+static EVICTED_WHOLE: AtomicU64 = AtomicU64::new(0);
+static EVICTED_WHOLE_BYTES: AtomicU64 = AtomicU64::new(0);
 static TRANSITIONS: AtomicU64 = AtomicU64::new(0);
 static ADMIT_US: AtomicU64 = AtomicU64::new(0);
 static ADMIT_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -1105,6 +1121,15 @@ fn reclaim_for_state(state: Pressure, emergency: bool) -> (u64, u64) {
             EVICTED_WINDOWS.fetch_add(n, Relaxed);
             EVICTED_BYTES.fetch_add(bytes, Relaxed);
             event(EventKind::Evict, Owner::ShadowWindow, bytes);
+        }
+    }
+    if let Some(idle_ms) = policy.whole_evict_idle_ms {
+        let (n, bytes) = crate::shadow::evict_whole_pressure(idle_ms, policy.whole_evict_most);
+        if n > 0 {
+            evicted = evicted.saturating_add(bytes);
+            EVICTED_WHOLE.fetch_add(n, Relaxed);
+            EVICTED_WHOLE_BYTES.fetch_add(bytes, Relaxed);
+            event(EventKind::Evict, Owner::ShadowWhole, bytes);
         }
     }
     if policy.trim_pools || emergency {
@@ -1273,7 +1298,7 @@ pub(crate) fn reserve(
 // Diagnostics
 // ---------------------------------------------------------------------------
 
-type LineKey = [u64; 15];
+type LineKey = [u64; 17];
 static LAST_LINE: Mutex<Option<LineKey>> = Mutex::new(None);
 
 /// Once a second from the frame line: the adaptive memory line, when the
@@ -1307,6 +1332,8 @@ pub(crate) fn line() {
     let rejected = REJECTED.load(Relaxed);
     let evicted_n = EVICTED_WINDOWS.load(Relaxed);
     let evicted_bytes = EVICTED_BYTES.load(Relaxed);
+    let evicted_whole = EVICTED_WHOLE.load(Relaxed);
+    let evicted_whole_bytes = EVICTED_WHOLE_BYTES.load(Relaxed);
     let reclaimed_bytes = RECLAIMED_BYTES.load(Relaxed);
     let reclaim_failed = RECLAIM_FAILED.load(Relaxed);
     let key: LineKey = [
@@ -1325,6 +1352,8 @@ pub(crate) fn line() {
         windows,
         window_bytes >> 23,
         pooled,
+        evicted_whole,
+        evicted_whole_bytes >> 23,
     ];
     {
         let mut last = LAST_LINE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1357,7 +1386,7 @@ pub(crate) fn line() {
          host textures {host_textures_mb} MB, staging pool {staging_pool_mb} MB, slot pool {pooled_pool_mb} MB), \
          gpu {gpu_mb} MB (card copies and windows {card_copies_mb} MB, before twins {card_twins_mb} MB, texture pool {texture_pool_mb} MB), \
          of which {pending_mb} MB retired (awaiting GPU completion); {reserved_mb} MB reserved ({reserved_host_mb} MB host, {reserved_gpu_mb} MB gpu); \
-         window cache {windows} windows ({window_mb} MB), slot pool {pooled} buffers; evictions {evicted_n} ({evicted_mb} MB); \
+         window cache {windows} windows ({window_mb} MB), slot pool {pooled} buffers; evictions {evicted_n} ({evicted_mb} MB), whole-copy evictions {evicted_whole} ({evicted_whole_mb} MB); \
          reclaimed {reclaimed_mb} MB in {reclaim_calls} passes ({reclaim_failed} failed attempts); \
          admissions {admitted} admitted of {attempts} attempts, {rejected} rejected ({deferred} deferred; policy {rej_policy}, budget {rej_budget}, card {rej_card}, overflow {rej_overflow}); \
          system card budget {budget_mb} MB / target {target_mb} MB / in use {used_mb} MB (system count, not a wired-memory measurement); \
@@ -1393,6 +1422,8 @@ pub(crate) fn line() {
         pooled = pooled,
         evicted_n = evicted_n,
         evicted_mb = evicted_bytes >> 20,
+        evicted_whole = evicted_whole,
+        evicted_whole_mb = evicted_whole_bytes >> 20,
         reclaimed_mb = reclaimed_bytes >> 20,
         reclaim_calls = RECLAIM_CALLS.load(Relaxed),
         reclaim_failed = reclaim_failed,
@@ -1739,6 +1770,10 @@ mod tests {
         assert_eq!(
             [normal, elevated, high, critical].map(|p| p.evict_most),
             [0, 8, 16, 32]
+        );
+        assert_eq!(
+            [normal, elevated, high, critical].map(|p| (p.whole_evict_idle_ms, p.whole_evict_most)),
+            [(None, 0), (Some(3_000), 64), (Some(1_000), 128), (Some(200), 256)]
         );
         assert_eq!(
             [normal, elevated, high, critical].map(|p| p.trim_pools),

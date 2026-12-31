@@ -498,7 +498,7 @@ pub(crate) fn line(outstanding: u64) {
     let parts = w.parts.max(1) as f64;
     let limits = limits(outstanding);
     tracing::info!(
-        "command submission (Part 7): requests {} (empty {}) lists {} commands {} refs {} est_payload_kib {:.1} (estimate, not measured Metal wired memory); parts {} (split requests {}, extra parts {}, max request lists/commands/refs/est_payload_kib {}/{}/{}/{:.1}; max part lists/commands/refs/est_payload_kib {}/{}/{}/{:.1}; mean per part lists/commands/est_payload_kib {:.1}/{:.1}/{:.1}; oversized atomic runs {}; empty parts {}); prep mean/max us {:.2}/{:.2}; ExecuteCommandLists commit mean/max us {:.2}/{:.2}; GPU wait mean/max us {:.2}/{:.2}; failures {} (fence {}); deferred {}; outstanding {}; fences signalled/completed/failed {}/{}/{}; pressure {}; limits runs/lists/commands/refs/est_payload_kib {}/{}/{}/{}/{:.1}; requests by pressure N/E/H/C {}/{}/{}/{}",
+        "command submission (Part 7): requests {} (empty {}) lists {} commands {} refs {} est_payload_kib {:.1} (estimate, not measured Metal wired memory; Metal descriptorBytes unavailable in D3DMetal); parts {} (split requests {}, extra parts {}, max request lists/commands/refs/est_payload_kib {}/{}/{}/{:.1}; max part lists/commands/refs/est_payload_kib {}/{}/{}/{:.1}; mean per part lists/commands/est_payload_kib {:.1}/{:.1}/{:.1}; oversized atomic runs {}; empty parts {}); prep mean/max us {:.2}/{:.2}; ExecuteCommandLists commit mean/max us {:.2}/{:.2}; GPU wait mean/max us {:.2}/{:.2}; failures {} (fence {}); deferred {}; outstanding {}; fences signalled/completed/failed {}/{}/{}; pressure {}; limits runs/lists/commands/refs/est_payload_kib {}/{}/{}/{}/{:.1}; requests by pressure N/E/H/C {}/{}/{}/{}",
         w.requests,
         w.empty_requests,
         w.original_lists,
@@ -577,7 +577,7 @@ pub(crate) fn log_request(
         parts = calls,
         oversized_atomic_runs = plan.oversized,
         pressure = pressure.name(),
-        "a submission of {lists} lists and {} commands in {calls} ExecuteCommandLists calls (runs={runs}, resource refs={}, estimated payload={} KiB (estimate, not measured Metal wired memory), pressure={})",
+        "a submission of {lists} lists and {} commands in {calls} ExecuteCommandLists calls (runs={runs}, resource refs={}, estimated payload={} KiB (estimate, not measured Metal wired memory; Metal descriptorBytes unavailable in D3DMetal), pressure={})",
         total.commands,
         total.refs,
         total.payload / KIB,

@@ -95,10 +95,11 @@ the Apple M3 8 GB Wine/D3DMetal test machine:
   (45,056 KiB), peak 49,152 KiB, largest single allocation 4,096 KiB;
   178,176 KiB logical served by range windows of 1,062,090 KiB registered;
   21 range asks, 21 window hits, 0 invalidation in that interval.
-- **World-load failure:** 3,360 title buffer copies denied from 02:39:58; Metal 4
-  `Insufficient Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory)` at
-  02:40:05 at about 5.3 GB card use against the 5461 MiB limit; process timed
-  out and was killed (rc -9). Original saved log had the same Metal OOM then
+- **World-load failure:** cumulative denied title buffer copy counter reached
+  3,360 at 02:40:04.817; Metal 4 `Insufficient Memory
+  (kIOGPUCommandBufferCallbackErrorOutOfMemory)` appeared at 02:40:05 at about
+  5.3 GB card use against the 5461 MiB limit; the process was killed at the
+  420 s timeout (rc -9). The original saved log had the same Metal OOM then
   `0xc0000005`, exit 5.
 - **Tested suite:** 190 passed, 14 ignored, 0 failed (Part 9 Wine suites).
 

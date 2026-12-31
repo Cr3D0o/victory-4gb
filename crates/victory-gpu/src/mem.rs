@@ -1096,10 +1096,13 @@ fn apply_policy(state: Pressure) {
 
 /// Releases cached allocations that are safe to release: slot-pool buffers
 /// over the state's cap, idle unreferenced non-dirty cached windows (LRU
-/// first, at most the state's count), and with `emergency` all empty pool
-/// blocks. Returns `(bytes released immediately, bytes evicted and retiring)`:
-/// pool and slot-pool trims are freed at once; evicted windows are counted
-/// in [`EVICTED_BYTES`] and drop when the submission watermark passes.
+/// first, at most the state's count), idle single-owner whole copies, and
+/// with `emergency` all empty pool blocks. Returns `(bytes released
+/// immediately, bytes evicted)`: pool, slot-pool trims and whole copies with
+/// no other owner are freed at once (so a refused admission may retry);
+/// evicted windows and whole copies with another owner are counted in
+/// [`EVICTED_BYTES`] / [`EVICTED_WHOLE_BYTES`] and drop when the submission
+/// watermark passes.
 fn reclaim_for_state(state: Pressure, emergency: bool) -> (u64, u64) {
     let policy = policy_for(state);
     let mut freed = 0u64;
@@ -1124,8 +1127,9 @@ fn reclaim_for_state(state: Pressure, emergency: bool) -> (u64, u64) {
         }
     }
     if let Some(idle_ms) = policy.whole_evict_idle_ms {
-        let (n, bytes) = crate::shadow::evict_whole_pressure(idle_ms, policy.whole_evict_most);
+        let (n, bytes, released) = crate::shadow::evict_whole_pressure(idle_ms, policy.whole_evict_most);
         if n > 0 {
+            freed = freed.saturating_add(released);
             evicted = evicted.saturating_add(bytes);
             EVICTED_WHOLE.fetch_add(n, Relaxed);
             EVICTED_WHOLE_BYTES.fetch_add(bytes, Relaxed);

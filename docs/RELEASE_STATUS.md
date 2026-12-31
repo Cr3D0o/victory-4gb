@@ -51,8 +51,9 @@ stays `0.6.1`; the release artifact hashes above still describe Part 8.
 - Shadow diagnostics add live, peak and largest single allocation plus range
   window counters. Whole-copy pressure eviction uses real policy thresholds
   (ELEVATED 3000 ms/64 copies, HIGH 1000 ms/128, CRITICAL 200 ms/256) and only
-  drops idle, clean, single-owner copies; no copy qualified during the recorded
-  world-load frame.
+  drops idle, clean, non-carded, single-owner copies; immediate frees count as
+  reclaimed bytes and bump `BUFFERS_CHANGED`. No copy qualified during the
+  recorded world-load frame.
 - `VICTORY_INPLACE=2` disables late wait/relay with a warning because this
   D3DMetal stack refuses placed resources (`Call failed (0x80004005)`).
 
@@ -86,7 +87,7 @@ Conditions: Wine + D3DMetal, Apple M3 8 GB, command `wine
 | Indirect wait/drop | 4 drops before post-paid fix in first Part 9 run | 0 drops; two waits 1531/1539 ms with `made=true` |
 | Memory before world frame | host textures up to 1,975 MB, texture pool 1,472 MB | same accounting at 02:39:56; shadow live 45,056 KiB, peak 49,152 KiB, largest 4,096 KiB; 178,176 KiB served by ranges of 1,062,090 KiB registered |
 | Metal limits | not logged | maxWired 5,461 MiB (5,726,633,984 B), currentWired 46/111 MiB at swap-chain creation; descriptorBytes unavailable |
-| World-load failure | Metal 4 `Insufficient Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory)` then `0xc0000005`, exit 5 | 3,360 host buffer copies denied from 02:39:58, Metal 4 `Insufficient Memory` at 02:40:05 against ~5.3 GB card use, process killed at timeout (rc -9) |
+| World-load failure | Metal 4 `Insufficient Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory)` then `0xc0000005`, exit 5 | Cumulative denied host buffer copy counter reached 3,360 at 02:40:04.817; Metal 4 `Insufficient Memory` at 02:40:05 against ~5.3 GB card use; process killed at 420 s timeout (rc -9) |
 
 Additional experiments, not adopted:
 `VICTORY_CARD_BUDGET_PERCENT=75` and `VICTORY_WAIT_RESIDENT=0` each stayed on

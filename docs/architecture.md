@@ -697,13 +697,15 @@ levels (`held_only`; `VICTORY_HELD_LEVELS=0` opts out) and large buffers use
 `largest_allocated` to shadow statistics and a pressure eviction pass:
 `mem::Policy` sets `whole_evict_idle_ms`/`whole_evict_most` to NORMAL none,
 ELEVATED 3000 ms/64, HIGH 1000 ms/128 and CRITICAL 200 ms/256.
-`shadow::evict_whole_pressure` scans under the buffer-table write lock and
-takes only idle, clean, non-invalidated, placed-free whole copies whose `Arc`
+`shadow::evict_whole_pressure` scans under the buffer-table write lock, bumps
+`BUFFERS_CHANGED` to invalidate thread-local lookup answers, and takes only
+idle, clean, non-invalidated, placed-free, non-carded whole copies whose `Arc`
 strong count is 1 and whose host resource has a single reference (no list,
 slot, refresh or flight owns them). It drops the allocation immediately when
-sole ownership holds, otherwise retires it through the usual submission
-window; `touch` keeps copies in active use out of the LRU list. The
-five-second memory line reports `whole-copy evictions`. In the recorded GTA VI
+sole ownership holds and returns the immediately freed bytes so admission can
+retry and reclaim counters include them, otherwise retires it through the
+usual submission window; `touch` keeps copies in active use out of the LRU
+list. The five-second memory line reports `whole-copy evictions`. In the recorded GTA VI
 world frame, every whole copy still had another owner, so zero whole copies
 were evicted and the pressure pass did not prevent that frame's Metal OOM.
 
@@ -732,11 +734,12 @@ title memory cannot safely be used in place without racing unrun flights.
 3415 at 02:39:58, logged 0 E5017/E5005 and 0 indirect drops, waited
 1531/1539 ms with `made=true` for two indirect pipelines, recorded shadow live
 45,056 KiB / peak 49,152 KiB / largest 4,096 KiB and 178,176 KiB served by
-ranges of 1,062,090 KiB registered. After 3,360 title buffer copies were denied
-from 02:39:58, D3DMetal logged `MTL4CommandQueueErrorDomain Code=3 Insufficient
-Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory)` at 02:40:05 with about
-5.3 GB card use against the measured 5461 MiB limit; the process timed out
-and was killed (rc -9). A separate original saved log had the same Metal OOM
+ranges of 1,062,090 KiB registered. The cumulative denied title buffer copy
+counter reached 3,360 at 02:40:04.817; D3DMetal logged
+`MTL4CommandQueueErrorDomain Code=3 Insufficient Memory
+(kIOGPUCommandBufferCallbackErrorOutOfMemory)` at 02:40:05 with about 5.3 GB
+card use against the measured 5461 MiB limit; the process was killed at the
+420 s timeout (rc -9). A separate original saved log had the same Metal OOM
 followed by `0xc0000005`, exit code 5. Experimental caps
 (`VICTORY_CARD_BUDGET_PERCENT=75`, `VICTORY_WAIT_RESIDENT=0`) stalled on the
 loading screen for 420 s and are not defaults. Part 9 is not

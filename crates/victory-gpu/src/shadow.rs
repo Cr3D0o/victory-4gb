@@ -3614,20 +3614,25 @@ pub(crate) fn evict_pressure(max_idle_ms: u64, any_age: bool, most: usize) -> (u
 /// - not used for `max_idle_ms` (time only: at seconds per frame a world-load
 ///   frame must still let go of copies used earlier in that same frame).
 ///
-/// The copy is taken out of the buffer table, marked invalidated and retired
-/// through the submission watermark; the next ask makes a fresh copy from
-/// the title's current memory (or a window, under pressure). Dirty copies
-/// are never evicted, so shader writes are never lost.
-pub(crate) fn evict_whole_pressure(max_idle_ms: u64, most: usize) -> (u64, u64) {
+/// The copy is taken out of the buffer table, marked invalidated and either
+/// freed immediately when the table was its sole owner or retired through the
+/// submission watermark; the next ask makes a fresh copy from the title's
+/// current memory (or a window, under pressure). Dirty copies, copies with a
+/// card-side twin and copies whose card-side state may be pending are never
+/// evicted, so shader writes are never lost. Returns `(copies, bytes,
+/// immediately released bytes)`. Taking the table bumps `BUFFERS_CHANGED` so
+/// thread-local `FOUND` answers cannot hand a removed copy out again.
+pub(crate) fn evict_whole_pressure(max_idle_ms: u64, most: usize) -> (u64, u64, u64) {
     if most == 0 {
-        return (0, 0);
+        return (0, 0, 0);
     }
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     {
         let Ok(mut map) = BUFFERS.try_write() else {
-            return (0, 0);
+            return (0, 0, 0);
         };
+        BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
         let mut pick: Vec<(u64, (u64, usize))> = Vec::new();
         for (key, entry) in map.iter() {
             let Some(s) = &entry.shadow else {
@@ -3638,6 +3643,7 @@ pub(crate) fn evict_whole_pressure(max_idle_ms: u64, most: usize) -> (u64, u64) 
                 || Arc::strong_count(s) != 1
                 || crate::host::references(&s.buffer) != 1
                 || dirty_without_writeback(s)
+                || s.card.is_some()
             {
                 continue;
             }
@@ -3664,12 +3670,14 @@ pub(crate) fn evict_whole_pressure(max_idle_ms: u64, most: usize) -> (u64, u64) 
         bytes = bytes.saturating_add(shadow.len);
     }
     let n = gone.len() as u64;
+    let mut freed = 0u64;
     for shadow in gone {
         // The table was its only owner and nothing else held its buffer
         // (checked under the table lock): no list, slot, refresh or flight
         // names it. Let the allocation go now instead of waiting out the
         // submission burial lag, which a long world-load frame cannot outlast.
         if Arc::strong_count(&shadow) == 1 && crate::host::references(&shadow.buffer) == 1 {
+            freed = freed.saturating_add(shadow.len);
             drop(shadow);
         } else {
             retire_window(shadow);
@@ -3681,14 +3689,15 @@ pub(crate) fn evict_whole_pressure(max_idle_ms: u64, most: usize) -> (u64, u64) 
         let last = SAID.load(Ordering::Relaxed);
         if now >= last + 1_000 && SAID.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
             tracing::info!(
-                "pressure eviction: {} whole host copies of title buffers let go ({} KiB), least recently used first, idle at least {} ms",
+                "pressure eviction: {} whole host copies of title buffers let go ({} KiB, {} KiB freed at once), least recently used first, idle at least {} ms",
                 n,
                 bytes >> 10,
+                freed >> 10,
                 max_idle_ms,
             );
         }
     }
-    (n, bytes)
+    (n, bytes, freed)
 }
 
 /// Before a slow lookup may make a whole copy, under pressure let go of
@@ -7865,11 +7874,11 @@ mod shadow_memory_tests {
         let first_ptr = Arc::as_ptr(&first);
         let weak = Arc::downgrade(&first);
         // Held by the CPU: the pressure pass must leave it alone.
-        assert_eq!(evict_whole_pressure(0, 64), (0, 0), "a held whole copy is not evicted");
+        assert_eq!(evict_whole_pressure(0, 64), (0, 0, 0), "a held whole copy is not evicted");
         assert!(weak.upgrade().is_some());
         drop(first);
-        let (went, bytes) = evict_whole_pressure(0, 64);
-        assert_eq!((went, bytes), (1, len as u64), "an idle unheld whole copy is let go");
+        let (went, bytes, freed) = evict_whole_pressure(0, 64);
+        assert_eq!((went, bytes, freed), (1, len as u64, len as u64), "an idle unheld whole copy is let go");
         crate::host::retire_all();
         assert!(weak.upgrade().is_none(), "the evicted copy is gone once the watermark passes");
         assert!(peek(start, 0x1000).is_none(), "the buffer table has no copy now");
@@ -7886,6 +7895,16 @@ mod shadow_memory_tests {
         assert_eq!(unsafe { *again.data.add(0x40) }, 0xA7, "the fresh copy has the title's current bytes");
         assert_eq!(stats::take().whole_made, 1);
         drop(again);
+        // A pending shader write keeps the whole copy: the pressure pass
+        // must not throw away dirty bytes.
+        let dirty = find(start + 0x40, 0x10).expect("the cached whole copy");
+        dirty.pending.lock().unwrap_or_else(|e| e.into_inner()).push((0, 0x10));
+        drop(dirty);
+        assert_eq!(evict_whole_pressure(0, 64), (0, 0, 0), "a dirty whole copy is not evicted");
+        let clean = find(start + 0x40, 0x10).expect("the dirty copy is still cached");
+        clean.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        drop(clean);
+        assert_eq!(evict_whole_pressure(0, 64), (1, len as u64, len as u64), "the clean copy is let go");
         unregister(RES, start);
         crate::host::retire_all();
         slot_pool_clear();

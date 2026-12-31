@@ -45,10 +45,12 @@ and no v0.7.0 release is claimed. Parts 1–8 behaviour is preserved.
 - Whole-copy pressure eviction: `mem::Policy` gains `whole_evict_idle_ms` and
   `whole_evict_most` (NORMAL none; ELEVATED 3000 ms/64; HIGH 1000 ms/128;
   CRITICAL 200 ms/256). `shadow::evict_whole_pressure` drops only idle,
-  un-invalidated, clean whole copies with `Arc` strong count 1 and one host
-  resource reference, releasing the allocation immediately when possible; the
-  memory line reports `whole-copy evictions`. In the observed GTA VI world
-  frame no copy met the single-owner test while the frame was being recorded.
+  un-invalidated, clean, non-carded whole copies with `Arc` strong count 1
+  and one host resource reference, bumps `BUFFERS_CHANGED`, releases the
+  allocation immediately when possible and reports that released byte count
+  so refused admissions can retry and reclaim counters include it; the memory
+  line reports `whole-copy evictions`. In the observed GTA VI world frame no
+  copy met the single-owner test while the frame was being recorded.
 - `submit` diagnostics state `Metal descriptorBytes unavailable in D3DMetal`
   beside the existing estimated-payload label.
 
@@ -60,9 +62,11 @@ and no v0.7.0 release is claimed. Parts 1–8 behaviour is preserved.
 - GTA VI 14:24 direct-launch reproduction (Wine D3DMetal, Apple M3 8 GB):
   the post-paid fix run reached world-load frame 3415 at 02:39:58, had 0
   E5017/E5005 and 0 indirect drops, waited 1531/1539 ms with `made=true` for
-  two indirect pipelines, then logged 3360 denied host buffer copies and Metal
-  4 `Insufficient Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory)` at
-  02:40:05 and exited with an access violation / code 5 (or was killed).
+  two indirect pipelines; the cumulative denied host buffer copy counter
+  reached 3,360 at 02:40:04.817 and Metal 4 `Insufficient Memory
+  (kIOGPUCommandBufferCallbackErrorOutOfMemory)` appeared at 02:40:05; the
+  process was killed at the 420 s timeout (rc -9). The earlier saved log had
+  the same Metal OOM followed by an access violation and exit code 5.
 - Experimental env checks were not accepted as defaults:
   `VICTORY_CARD_BUDGET_PERCENT=75` and `VICTORY_WAIT_RESIDENT=0` both stayed
   on the loading screen for the full 420 s timeout without reaching world

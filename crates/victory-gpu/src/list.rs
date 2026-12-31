@@ -2038,7 +2038,10 @@ extern "system" fn execute_indirect(
         Some(reason)
     };
     #[cfg(not(windows))]
-    let reason = Some(Reason::Other);
+    let reason = {
+        crate::indirect::stats::reject(Reason::Other);
+        Some(Reason::Other)
+    };
     if ran {
         return;
     }

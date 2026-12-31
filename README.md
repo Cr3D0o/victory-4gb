@@ -38,7 +38,7 @@ This repository holds the 4 GB research fork of VIctory: adaptive memory, adapti
 | RTX 3050 Laptop 4 GB · Dathi v17 | **10.92 FPS** on the route · **16.02 FPS** with the boat stationary |
 | Part 7 GTA VI final 240 s run | 26,836 requests · 39,337 parts · **0 failures** (startup screen, no playable world) |
 | Part 8 GTA VI final 180 s run | 30.0 fps startup screen · 0 failed fences · no Metal error (no playable world) |
-| Part 9 GTA VI direct launch (Apple M3 8 GB, Wine D3DMetal) | Reached world-load frame at 02:39:58 (2m24): 0 E5017/E5005, 0 indirect drops; then Metal 4 `Insufficient Memory` at ~5.3 GB card use against measured maxWired 5461 MiB, exit code 5 |
+| Part 9 GTA VI direct launch (Apple M3 8 GB, Wine D3DMetal) | Reached world-load frame at 02:39:58: 0 E5017/E5005, 0 indirect drops; then Metal 4 `Insufficient Memory` at ~5.3 GB card use against measured maxWired 5461 MiB, process killed at timeout (rc -9; the original saved log ended with access violation, exit code 5) |
 | Verified Part 9 Wine suites | **190 passed · 14 ignored · 0 failed** in the listed suites; see [Release status](docs/RELEASE_STATUS.md#part-9-working-tree-unreleased) |
 | Codebase | 11 workspace packages · 233 Rust files · 216,709 lines · 1,281 `#[test]` attributes (v0.6.1 counts) |
 

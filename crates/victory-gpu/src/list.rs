@@ -150,14 +150,21 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// is a host GPU.
 #[cfg(windows)]
 fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    let Some(list) = host_list(this) else { return };
+    let _ = with_state_result(this, f);
+}
+
+/// As [`with_state`], returning what `f` returned; `None` if there is no host GPU.
+#[cfg(windows)]
+fn with_state_result<R>(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R) -> Option<R> {
+    let list = host_list(this)?;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    let out = f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
+    Some(out)
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -1989,7 +1996,7 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         // Not one of the title signatures the host knows the layout of.
         crate::indirect::stats::reject(Reason::Signature);
-        indirect_dropped(signature, 0, &[], max, address, count);
+        indirect_dropped(signature, 0, &[], max, address, count, Some(Reason::Signature));
         return;
     };
     let mut ran = false;
@@ -2000,11 +2007,25 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
-        });
-        // Dropped on the host: it counted why (`crate::draw`).
-        None
+        // Dropped on the host: `execute_indirect` counted why (`crate::draw`).
+        with_state_result(this, |list, s| {
+            match s.execute_indirect(list, (kind, stride, max), address, counter) {
+                Ok(()) => {
+                    ran = true;
+                    None
+                }
+                Err(reason) => Some(reason),
+            }
+        })
+        .flatten()
+        .or_else(|| {
+            if !ran {
+                crate::indirect::stats::reject(Reason::Other);
+                Some(Reason::Other)
+            } else {
+                None
+            }
+        })
     } else {
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
@@ -2012,17 +2033,16 @@ extern "system" fn execute_indirect(
             address.is_some(),
             count.is_null() || counter.is_some()
         ));
-        Some(if matches!(args, [[_, ..]]) { Reason::Range } else { Reason::Signature })
+        let reason = if matches!(args, [[_, ..]]) { Reason::Range } else { Reason::Signature };
+        crate::indirect::stats::reject(reason);
+        Some(reason)
     };
     #[cfg(not(windows))]
     let reason = Some(Reason::Other);
-    if let Some(reason) = reason {
-        crate::indirect::stats::reject(reason);
-    }
     if ran {
         return;
     }
-    indirect_dropped(signature, stride, args, max, address, count);
+    indirect_dropped(signature, stride, args, max, address, count, reason);
 }
 
 /// Counts an `ExecuteIndirect` that did not run, and logs it once for each
@@ -2034,19 +2054,23 @@ fn indirect_dropped(
     max: u32,
     address: Option<u64>,
     count: This,
+    reason: Option<crate::indirect::stats::Reason>,
 ) {
+    use crate::indirect::stats::Reason;
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    static SEEN: std::sync::Mutex<Vec<(usize, &'static str)>> = std::sync::Mutex::new(Vec::new());
+    let why = reason.map_or("unknown", Reason::name);
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&(signature as usize)) {
-        seen.push(signature as usize);
+    if !seen.contains(&(signature as usize, why)) {
+        seen.push((signature as usize, why));
         tracing::info!(
             stride,
             ?args,
             max,
             address = ?address.map(|a| format!("{a:#x}")),
             counted = !count.is_null(),
-            "indirect execution dropped (first time for this signature)"
+            reason = why,
+            "indirect execution dropped (first time for this signature and reason)"
         );
     }
 }

@@ -618,6 +618,17 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// The host pipeline for an indirect execution: as [`host_pipeline`], but a
+/// pending pipeline may use the indirect execution wait budget, so a first
+/// world-load indirect call is not dropped while its shaders are made.
+#[cfg(windows)]
+pub(crate) fn host_pipeline_indirect<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    make::ready_indirect(&pipeline(this).host)
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {

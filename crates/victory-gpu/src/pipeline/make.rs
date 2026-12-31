@@ -240,6 +240,29 @@ fn screens_first() -> bool {
     !screen_budget().is_zero()
 }
 
+/// Waiting allowed per title frame for an indirect execution's pipeline
+/// (`VICTORY_INDIRECT_WAIT_MS`, 10 s; 0: like the other pipelines).
+///
+/// The title's first world-load frame asks for thousands of new pipelines;
+/// the ordinary half-second frame budget is spent before the shaders of an
+/// ExecuteIndirect call finish translating. Those calls often run once, so a
+/// drop loses the draw or dispatch rather than retrying next frame. Indirect
+/// executions get their own shared budget, below the title's 30 s watchdog.
+fn indirect_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = indirect_wait_ms(std::env::var("VICTORY_INDIRECT_WAIT_MS").ok().as_deref());
+        tracing::info!(millis, "indirect execution pipeline wait budget per frame");
+        Duration::from_millis(millis)
+    })
+}
+
+/// Parses `VICTORY_INDIRECT_WAIT_MS` (default 10,000 ms; valid 0 disables the
+/// extra wait, invalid or negative values fall back to the default).
+fn indirect_wait_ms(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(10_000)
+}
+
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
@@ -262,6 +285,23 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
+    }
+    p.made.get()?.as_ref()
+}
+
+/// The host pipeline for an indirect execution: as [`ready`], but a pending
+/// pipeline may use [`indirect_budget`], so a first world-load indirect call
+/// is not dropped while its shaders are still being made.
+pub(crate) fn ready_indirect(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if p.left_out.is_some() {
+        return None;
+    }
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        super::library::note_used(&p.key);
+    }
+    if p.made.get().is_none() {
+        start(p, REQUESTED);
+        wait_indirect(p, crate::frame::current());
     }
     p.made.get()?.as_ref()
 }
@@ -326,14 +366,30 @@ fn shared_budget() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    wait_kind(p, frame, if screen { 1 } else { 0 });
+}
+
+/// Waits for an indirect execution's pipeline with its own budget.
+fn wait_indirect(p: &Pending, frame: u64) {
+    wait_kind(p, frame, 2);
+}
+
+/// Wait category: 0 ordinary pipelines, 1 passes over the screen, 2 indirect
+/// executions. Each kind has its own budget for the frame.
+fn wait_kind(p: &Pending, frame: u64, kind: usize) {
+    let budget = match kind {
+        1 => screen_budget(),
+        2 => indirect_budget(),
+        _ => wait_budget(),
+    };
     if budget.is_zero() {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now); of the passes over the screen too.
-    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
-    let spent_of = &SPENT[usize::from(screen)];
+    // taken by a thread waiting now); of the passes over the screen and
+    // indirect executions too.
+    static SPENT: [Mutex<(u64, Duration)>; 3] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 3];
+    let spent_of = &SPENT[kind];
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
@@ -341,7 +397,12 @@ fn wait(p: &Pending, frame: u64) {
             *spent = (frame, Duration::ZERO);
         }
         let left = budget.saturating_sub(spent.1);
-        if shared {
+        // Indirect calls run on several recording threads at once; reserving
+        // the whole remaining budget for one waiter would make every other
+        // indirect call see zero left and drop before its pipeline is made
+        // (observed at world load: three drops while one thread waited). Count
+        // what each indirect wait actually waited after it returns instead.
+        if shared && kind != 2 {
             spent.1 += left;
         }
         left
@@ -361,7 +422,7 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
-    if screen && waited > Duration::from_millis(500) {
+    if kind == 1 && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
             made = p.made.get().is_some(),
@@ -369,11 +430,22 @@ fn wait(p: &Pending, frame: u64) {
             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
         );
     }
+    if kind == 2 && waited > Duration::from_millis(500) {
+        tracing::info!(
+            ms = waited.as_millis() as u64,
+            budget_ms = budget.as_millis() as u64,
+            made = p.made.get().is_some(),
+            shaders = ?p.shaders,
+            "an indirect execution's pipeline was waited for (VICTORY_INDIRECT_WAIT_MS sets the frame budget)"
+        );
+    }
     {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
         if spent.0 == frame {
-            if shared {
+            if kind == 2 {
+                spent.1 = spent.1.saturating_add(waited);
+            } else if shared {
                 spent.1 = spent.1.saturating_sub(left - waited);
             } else {
                 spent.1 += waited;
@@ -732,5 +804,14 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    #[test]
+    fn indirect_wait_budget_parses_ms() {
+        assert_eq!(super::indirect_wait_ms(None), 10_000);
+        assert_eq!(super::indirect_wait_ms(Some("2500")), 2500);
+        assert_eq!(super::indirect_wait_ms(Some(" 0 ")), 0);
+        assert_eq!(super::indirect_wait_ms(Some("not a number")), 10_000);
+        assert_eq!(super::indirect_wait_ms(Some("-5")), 10_000);
     }
 }

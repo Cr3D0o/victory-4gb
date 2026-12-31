@@ -4844,18 +4844,18 @@ impl State {
         (kind, stride, max): (u32, u32, u32),
         arguments: u64,
         count: Option<u64>,
-    ) -> bool {
+    ) -> Result<(), crate::indirect::stats::Reason> {
         use crate::indirect::stats::{Path, Reason};
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             crate::indirect::stats::reject(Reason::Other);
             crate::pipeline::note_drop(self.pipeline as This);
-            return false;
+            return Err(Reason::Other);
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             crate::indirect::stats::reject(Reason::Other);
-            return false;
+            return Err(Reason::Other);
         }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
@@ -4869,12 +4869,13 @@ impl State {
         let reject = |reason: Reason, what: &str| {
             crate::indirect::stats::reject(reason);
             why(what);
+            Err(reason)
         };
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = crate::pipeline::host_pipeline_indirect(self.pipeline as This) else {
             crate::indirect::stats::reject(Reason::Pipeline);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
-            return false;
+            return Err(Reason::Pipeline);
         };
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
@@ -4900,27 +4901,22 @@ impl State {
             _ => false,
         };
         if !matches_kind {
-            reject(
+            return reject(
                 Reason::Pipeline,
                 &format!(
                     "pipeline mismatch (compute {}, mesh {}, topology {})",
                     p.compute, p.mesh, self.topology
                 ),
             );
-            return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {
-            reject(Reason::Range, "arguments outside title buffers");
-            return false;
+            return reject(Reason::Range, "arguments outside title buffers");
         };
         let counter = match count {
             Some(at) => match crate::shadow::find_any(at, 4) {
                 Some(s) => Some((s, at)),
-                None => {
-                    reject(Reason::Range, "count outside title buffers");
-                    return false;
-                }
+                None => return reject(Reason::Range, "count outside title buffers"),
             },
             None => None,
         };
@@ -4928,12 +4924,10 @@ impl State {
             .then(|| host_signature(kind, stride))
             .flatten()
         else {
-            reject(Reason::Signature, "no host signature");
-            return false;
+            return reject(Reason::Signature, "no host signature");
         };
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
-            reject(Reason::Other, "mesh draws are switched off (VICTORY_MESH_TEST=skip)");
-            return false;
+            return reject(Reason::Other, "mesh draws are switched off (VICTORY_MESH_TEST=skip)");
         }
         // Signature, kind, pipeline and range are accepted from here on.
         crate::indirect::stats::validated();
@@ -5017,11 +5011,10 @@ impl State {
                         offset,
                         counter.as_ref().map(|(_, at)| *at),
                     );
-                    reject(
+                    return reject(
                         if layout.is_none() { Reason::Range } else { Reason::Clamp },
                         "not bounded (no clamp, or arguments not 4-byte aligned)",
                     );
-                    return false;
                 };
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
@@ -5046,8 +5039,7 @@ impl State {
             _ => false,
         };
         if !ran {
-            reject(Reason::Prepare, "prepare failed");
-            return false;
+            return reject(Reason::Prepare, "prepare failed");
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -5097,7 +5089,7 @@ impl State {
         } else {
             INDIRECT_DRAWS.fetch_add(1, Ordering::Relaxed);
         }
-        true
+        Ok(())
     }
 }
 

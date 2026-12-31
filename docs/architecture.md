@@ -670,6 +670,79 @@ loading state under CRITICAL pressure, hit Metal queue OutOfMemory at about
 Elvora device-lost diagnostic. That Metal OOM is not delivered through
 D3D12 and remains unfixed.
 
+### World-load GPU recovery and diagnostics (Part 9, unreleased)
+
+Part 9 is a working-tree milestone and not a released version. Its aim is the
+GTA VI world-load frame on Apple Silicon under Wine/D3DMetal.
+
+**ExecuteIndirect.** Indexed-TGSM argument clamps and ambient
+`RWTexture2D.GetDimensions` compatibility use the existing corrected shader
+sources and compile with Wine D3DCompile/vkd3d-shader; `the_clamps_compile`,
+`argument_clamp_builds` and `the_passes_build` pass under Wine. Indirect
+pipelines are requested through `pipeline::host_pipeline_indirect`, with a
+separate per-frame budget `VICTORY_INDIRECT_WAIT_MS` (default 10,000 ms; valid
+`0` disables extra waiting). Unlike ordinary waiters, indirect (kind 2)
+waiters do not reserve budget up front: each thread sees the remaining budget
+and adds only what it actually waited after returning. This fixes the observed
+world-load starvation where one waiter reserved the shared budget and other
+recording threads dropped calls before their pipelines were made. The wait log
+reports `budget_ms` and `made`; `draw::State::execute_indirect` returns a
+rejection `Reason`, propagated to throttled `list` drop logs, so no indirect
+execution is dropped silently. Existing batching paths and indirect argument
+semantics are unchanged.
+
+**Host copies and pressure.** Title textures already default to held-only mip
+levels (`held_only`; `VICTORY_HELD_LEVELS=0` opts out) and large buffers use
+4 MiB range windows where safe. Part 9 adds `peak_allocated` and
+`largest_allocated` to shadow statistics and a pressure eviction pass:
+`mem::Policy` sets `whole_evict_idle_ms`/`whole_evict_most` to NORMAL none,
+ELEVATED 3000 ms/64, HIGH 1000 ms/128 and CRITICAL 200 ms/256.
+`shadow::evict_whole_pressure` scans under the buffer-table write lock and
+takes only idle, clean, non-invalidated, placed-free whole copies whose `Arc`
+strong count is 1 and whose host resource has a single reference (no list,
+slot, refresh or flight owns them). It drops the allocation immediately when
+sole ownership holds, otherwise retires it through the usual submission
+window; `touch` keeps copies in active use out of the LRU list. The
+five-second memory line reports `whole-copy evictions`. In the recorded GTA VI
+world frame, every whole copy still had another owner, so zero whole copies
+were evicted and the pressure pass did not prevent that frame's Metal OOM.
+
+**Metal wired limits.** `host::MetalLimits` queries DXGI local and shared
+memory groups. On the test Apple M3 8 GB under D3DMetal, local Budget is
+5,726,633,984 bytes (5461 MiB), identical to
+`MTLDevice.recommendedMaxWorkingSetSize`; local CurrentUsage is the driver's
+system card use, not per-process `MTLDevice.currentAllocatedSize`. There is no
+Metal `descriptorBytes` query exposed through D3DMetal, so the field is `None`
+and every log line says `descriptorBytes unavailable`. Limits are logged at
+swap-chain creation and at the five-second monitor summary in release builds.
+No 5.33 GiB constant is hardcoded: query results feed the line and existing
+card-memory accounting.
+
+**Submission and synchronisation.** Existing Part 7 splitting already keeps
+one queue, one fence `Signal` after the last part, original list order and
+all cross-queue dependencies; Part 9 keeps those paths and adds no extra GPU
+synchronisation. Real limits show the world-load failure happens on the
+D3DMetal Metal 4 command-queue path after host buffer copies are denied, before
+any further host split could reduce the process's wired working set.
+`VICTORY_INPLACE=2` now disables late wait/relay with a warning because this
+D3DMetal stack refuses `CreatePlacedResource` (`Call failed (0x80004005)`), so
+title memory cannot safely be used in place without racing unrun flights.
+
+**Observed GTA VI result.** The post-paid-fix run reached world-load frame
+3415 at 02:39:58, logged 0 E5017/E5005 and 0 indirect drops, waited
+1531/1539 ms with `made=true` for two indirect pipelines, recorded shadow live
+45,056 KiB / peak 49,152 KiB / largest 4,096 KiB and 178,176 KiB served by
+ranges of 1,062,090 KiB registered. After 3,360 title buffer copies were denied
+from 02:39:58, D3DMetal logged `MTL4CommandQueueErrorDomain Code=3 Insufficient
+Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory)` at 02:40:05 with about
+5.3 GB card use against the measured 5461 MiB limit; the process timed out
+and was killed (rc -9). A separate original saved log had the same Metal OOM
+followed by `0xc0000005`, exit code 5. Experimental caps
+(`VICTORY_CARD_BUDGET_PERCENT=75`, `VICTORY_WAIT_RESIDENT=0`) stalled on the
+loading screen for 420 s and are not defaults. Part 9 is not
+acceptance-complete; the full test list and caveats are in
+[`docs/RELEASE_STATUS.md`](RELEASE_STATUS.md).
+
 ## Shaders
 
 `victory_shader::ir::build` turns a native program into SSA, one

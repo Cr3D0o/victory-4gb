@@ -11,6 +11,12 @@ written by [`scripts/build-docs.py`](../scripts/build-docs.py), with figures
 taken from the CSV/JSON tables in [`docs/data/`](data/) and repository facts.
 Read the caveats before quoting a number.
 
+The tables, charts and code counts on this page remain the **v0.6.1 Part 8
+release** dataset. Part 9 is an unreleased working-tree milestone; its verified
+Wine suites (190 passed, 14 ignored, 0 failed) and GTA VI direct-launch
+observations are recorded in [`docs/RELEASE_STATUS.md`](RELEASE_STATUS.md#part-9-working-tree-unreleased)
+and are not mixed into the published v0.6.1 charts.
+
 ## Chart gallery
 
 | Chart | What it shows | Data source |

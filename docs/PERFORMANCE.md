@@ -71,6 +71,45 @@ This run alternated four configurations using `VICTORY_AB=6,VICTORY_RELAY_EACH,V
 
 FPS rows for this section, including capture and six-cycle A/B phase means, are in [`docs/data/fps_benchmarks.csv`](data/fps_benchmarks.csv). GPU command timing components are in [`docs/data/gpu_command_breakdown.csv`](data/gpu_command_breakdown.csv).
 
+## Part 9 · World-load GPU recovery and wired-memory diagnostics (unreleased)
+
+Part 9 is in the working tree and has no release tag. It changes no benchmark
+numbers above and claims no speedup. Its measurements are real log values from
+the Apple M3 8 GB Wine/D3DMetal test machine:
+
+- **Shader compilation:** 0 E5017 and 0 E5005 in the final GTA VI direct launch;
+  `indirect::tests::the_clamps_compile` and `ambient::tests::the_passes_build`
+  pass under Wine.
+- **Indirect pipeline wait/drop:** the first Part 9 run had 4 indirect drops
+  before the post-paid fix; the post-paid run had 0 drops and two waits of
+  1531 ms and 1539 ms with `made=true`.
+- **Metal limits:** maxWired 5461 MiB (5,726,633,984 bytes; equal to
+  `MTLDevice.recommendedMaxWorkingSetSize`) and currentWired 46/111 MiB at
+  swap-chain creation, then 1675/1889/1826 MiB at the next three five-second
+  summaries of the final 75 s launch; `descriptorBytes unavailable`. The limits
+  are logged at swap-chain creation and every five-second monitor summary in
+  release builds.
+- **Memory accounting at the world frame (02:39:56):** host 2083 MB (host
+  textures 1975 MB, shadow 44 MB, staging 64 MB), GPU 1472 MB (texture pool),
+  RAM short 772 MB, card use 56 % of budget. Shadow line: 11 live buffers
+  (45,056 KiB), peak 49,152 KiB, largest single allocation 4,096 KiB;
+  178,176 KiB logical served by range windows of 1,062,090 KiB registered;
+  21 range asks, 21 window hits, 0 invalidation in that interval.
+- **World-load failure:** 3,360 title buffer copies denied from 02:39:58; Metal 4
+  `Insufficient Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory)` at
+  02:40:05 at about 5.3 GB card use against the 5461 MiB limit; process timed
+  out and was killed (rc -9). Original saved log had the same Metal OOM then
+  `0xc0000005`, exit 5.
+- **Tested suite:** 190 passed, 14 ignored, 0 failed (Part 9 Wine suites).
+
+Whole-copy pressure eviction (ELEVATED 3 s/64, HIGH 1 s/128, CRITICAL 200 ms/256)
+recorded zero evictions in that GTA frame because copies still had a list,
+slot or other owner; it is covered by unit tests, not claimed as a world-load
+fix. Experiments `VICTORY_CARD_BUDGET_PERCENT=75` and
+`VICTORY_WAIT_RESIDENT=0` stalled on the loading screen for 420 s without
+reaching the world frame and are not enabled. Full status:
+[`docs/RELEASE_STATUS.md`](RELEASE_STATUS.md).
+
 ## Part 8 · GPU synchronisation and crash recovery (v0.6.1)
 
 Part 8 adds a bounded, pure-std sync tracker (`crates/victory-gpu/src/sync.rs`) for every host submission, queue kind, dependency, fence, resource and recovery action. Submission states are `CREATED → RECORDED → QUEUED → SUBMITTED → EXECUTING → COMPLETED`, with explicit terminal `FAILED`, `CANCELLED` and `TIMED_OUT`; invalid transitions are rejected and diagnosed. Host submissions, title queue waits/signals, async-lane work and upload-ahead copy batches are linked through queue ids and unique fence keys. Virtual fences use unique keys (never recycled addresses), accept only monotonic values, treat duplicates idempotently and ignore stale signals; failure is stored separately, never advances completion, wakes CPU waiters and makes `SetEventOnCompletion`/`Signal` return `E_FAIL`. Host and copy-worker waits replace infinite waits with bounded slices that check fence failure and device removal. Soft timeout is 10 s (`VICTORY_SYNC_TIMEOUT_MS`) and hard timeout 60 s (`VICTORY_SYNC_HARD_TIMEOUT_MS`): only work waiting on dependencies, fences or queue state hard-fails and stalls; live GPU execution gets slow warnings. Recovery is L1 isolated submission failure with dependent/fence propagation, L2 queue stall with held/async work dropped and no unsafe resume, L3 device loss with new work refused and waiters failed when completion is unknown (`resume_queue` and device creation refuse; no Metal reset), and L4 fatal host failure with a bounded 4 KiB crash snapshot written before marking the device lost. Resources referenced by GPU work are `Abandoned`, not reclaimed, until confirmed completion or device termination; `reclaim_resource` refuses live or unknown ownership. The upload-ahead copy worker no longer calls `finish` on failure, so a failed copy cannot mark an upload `DONE`. Full design, limits, tests and measured overhead are in [`docs/GPU_SYNCHRONISATION.md`](GPU_SYNCHRONISATION.md).
@@ -120,7 +159,7 @@ Planning costs 263 ns per 32-run request; host list creation about 29 µs each. 
 
 ### Synchronisation and failure guarantees
 
-All parts go to the same queue in original order; no signal sits between parts and one fence `Signal` follows the last. Command order, barriers, prelude transitions, resource states, indirect buffers, command signatures and `HostList`/`Detached`/`Flight` ownership are unchanged until the single fence completes. Part 6 reclamation uses the same submission watermark and never sees a split part as separate completion. Failed fence signal, event registration or wait calls call `host::fail` with the error; counters update first. Relay wait errors are counted and retried; device-removed landings fail with the count. Part 8 adds fence failure handling, cross-queue dependency tracking, timeout detection and L1–L4 recovery, described above; Parts 9–10 remain out of scope.
+All parts go to the same queue in original order; no signal sits between parts and one fence `Signal` follows the last. Command order, barriers, prelude transitions, resource states, indirect buffers, command signatures and `HostList`/`Detached`/`Flight` ownership are unchanged until the single fence completes. Part 6 reclamation uses the same submission watermark and never sees a split part as separate completion. Failed fence signal, event registration or wait calls call `host::fail` with the error; counters update first. Relay wait errors are counted and retried; device-removed landings fail with the count. Part 8 adds fence failure handling, cross-queue dependency tracking, timeout detection and L1–L4 recovery, described above. Part 9 working-tree changes keep this split/order/fence path unchanged; its world-load recovery remains incomplete and Part 10 is out of scope.
 
 ## Part 6 · Adaptive memory management (v0.5.0)
 

@@ -4,6 +4,71 @@ Notable changes to this tree. Versions follow semantic versioning; the
 workspace version is the version of `victory.exe`. Each milestone produces a
 semantic-versioned GitHub release with build artifacts.
 
+## [Unreleased] — Part 9: World-Load GPU Recovery & Wired-Memory Optimisation
+
+Part 9 is an unreleased working-tree milestone. ExecuteIndirect compilation,
+indirect submission, ambient compatibility, range-window shadowing and
+measured Metal wired-limit diagnostics are implemented and tested. The GTA VI
+world-load frame still fails inside D3DMetal with Metal 4 `Insufficient
+Memory` on the 8 GB M3 test machine, so Part 9 is **not** acceptance-complete
+and no v0.7.0 release is claimed. Parts 1–8 behaviour is preserved.
+
+### Fixed
+
+- `pipeline::make` and `pipeline::host_pipeline_indirect`: ExecuteIndirect
+  pipelines get their own frame wait budget (`VICTORY_INDIRECT_WAIT_MS`,
+  default 10,000 ms; valid `0` disables extra waiting). Kind 2 accounting is
+  post-paid, so one waiter no longer reserves the whole budget and starves
+  other recording threads. The wait log prints the real `budget_ms` and
+  `made` state instead of claiming a drop.
+- `draw::State::execute_indirect` returns `Result<(), Reason>` and propagates
+  every rejection reason through `list`; drops are throttled per signature and
+  reason (including `reason="pipeline"`). Indirect draws are never silently
+  dropped without a recorded reason.
+- Existing indexed-TGSM argument clamps and ambient `GetDimensions` fixes are
+  covered by the Part 9 Wine suites: no E5017 or E5005 in the final GTA VI
+  run. Batch indirect execution keeps its existing paths.
+- `late_stage`: `VICTORY_INPLACE=2` now turns late wait/relay off with an
+  explicit warning instead of allowing title-memory writes to race an unrun
+  flight on a stack whose placed-resource path is refused.
+
+### Added
+
+- `host::MetalLimits`: measured `maxWired` (DXGI local Budget; equals
+  `MTLDevice.recommendedMaxWorkingSetSize` under D3DMetal: 5,726,633,984 B =
+  5461 MiB on the test M3), `currentWired` (DXGI local CurrentUsage, system
+  card use), `available` and `shared_budget`; `descriptorBytes` is `None` and
+  logged as `unavailable` because D3DMetal does not expose it. Logged at
+  swap-chain creation and every five-second monitor summary in release builds.
+- Shadow diagnostics: `peak_allocated` and `largest_allocated` in `Stats`
+  and the shadow memory line, alongside live copies, windows and range stats.
+- Whole-copy pressure eviction: `mem::Policy` gains `whole_evict_idle_ms` and
+  `whole_evict_most` (NORMAL none; ELEVATED 3000 ms/64; HIGH 1000 ms/128;
+  CRITICAL 200 ms/256). `shadow::evict_whole_pressure` drops only idle,
+  un-invalidated, clean whole copies with `Arc` strong count 1 and one host
+  resource reference, releasing the allocation immediately when possible; the
+  memory line reports `whole-copy evictions`. In the observed GTA VI world
+  frame no copy met the single-owner test while the frame was being recorded.
+- `submit` diagnostics state `Metal descriptorBytes unavailable in D3DMetal`
+  beside the existing estimated-payload label.
+
+### Observed
+
+- Wine suites: **190 passed, 14 ignored, 0 failed** (see
+  `docs/RELEASE_STATUS.md`); no new failures in tested modules. Two
+  pre-existing `descriptor::host::tests` failures remain untouched.
+- GTA VI 14:24 direct-launch reproduction (Wine D3DMetal, Apple M3 8 GB):
+  the post-paid fix run reached world-load frame 3415 at 02:39:58, had 0
+  E5017/E5005 and 0 indirect drops, waited 1531/1539 ms with `made=true` for
+  two indirect pipelines, then logged 3360 denied host buffer copies and Metal
+  4 `Insufficient Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory)` at
+  02:40:05 and exited with an access violation / code 5 (or was killed).
+- Experimental env checks were not accepted as defaults:
+  `VICTORY_CARD_BUDGET_PERCENT=75` and `VICTORY_WAIT_RESIDENT=0` both stayed
+  on the loading screen for the full 420 s timeout without reaching world
+  load; `VICTORY_INPLACE=2` failed with `Call failed (0x80004005)` and still
+  OOM'd. These are recorded as failed experiments, not fixes.
+
 ## [0.6.1] — 2026-12-31 — Part 8: GPU Synchronisation & Crash Recovery
 
 Previous tag is `v0.6.0`; the version moves to 0.6.1 (patch). Part 8 adds a

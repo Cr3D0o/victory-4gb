@@ -4,7 +4,8 @@ This page documents the Part 8 synchronisation layer added in v0.6.1. It
 covers the original execution paths, the new state model, fence ownership,
 dependency tracking, timeout and recovery rules, resource lifetime, Metal
 error reporting limits, crash diagnostics, tests and known limits. It is not
-a general GPU diagnostics dashboard; that belongs to Parts 9–10.
+a general GPU diagnostics dashboard (Part 10); Part 9's targeted world-load
+measurements are recorded in [`docs/RELEASE_STATUS.md`](RELEASE_STATUS.md).
 
 ## Original architecture (before Part 8)
 
@@ -362,6 +363,20 @@ Metal queue error is not returned through D3D12, so the sync layer cannot
 observe or recover it and it remains unfixed. No claim is made that the old
 crash is caused by synchronisation or is resolved.
 
+**Part 9 working tree (unreleased).** Part 9 keeps the same queue order,
+one-fence-per-submission and cross-queue dependency model; no extra GPU
+synchronisation is introduced. It adds a separate post-paid wait budget for
+ExecuteIndirect pipelines (default 10,000 ms via `VICTORY_INDIRECT_WAIT_MS`),
+returns rejection reasons instead of silent indirect drops, adds measured
+Metal wired-limit logging and shadow pressure eviction, and turns late
+wait/relay off with a warning under `VICTORY_INPLACE=2` on this D3DMetal stack.
+The GTA VI post-paid run reached world-load frame 3415 with 0 indirect drops
+and waited 1531/1539 ms with `made=true`, then D3DMetal logged Metal 4
+`Insufficient Memory` at 02:40:05 (about 5.3 GB card use against measured
+maxWired 5461 MiB) and the process was killed at timeout. The Metal error
+still bypasses D3D12 and is not a synchronisation failure; Part 9 does not
+resolve it. Details: [`docs/RELEASE_STATUS.md`](RELEASE_STATUS.md).
+
 ## Known limitations
 
 - D3D12/D3DMetal does not expose Metal command-buffer status or NSError
@@ -389,6 +404,8 @@ crash is caused by synchronisation or is resolved.
   hardware fault-injection test.
 - Part 7's atomic closed command list limit remains: a single closed list
   larger than the device limit cannot be split at submission time.
-  Recording-time splitting, the unified diagnostics dashboard and the final
-  GTA VI optimisation milestone belong to Parts 9–10 and are not implemented
-  here.
+  Recording-time splitting is not implemented.
+- Part 9 working-tree fixes and diagnostics are not a completed milestone: the
+  GTA VI world-load frame still exceeds the measured 5461 MiB Metal wired
+  limit on the 8 GB M3 under D3DMetal. The unified diagnostics dashboard
+  belongs to Part 10 and is not implemented.

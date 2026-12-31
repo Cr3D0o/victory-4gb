@@ -17,6 +17,20 @@ const MAX_ENCODED_RUN: usize = 512;
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
 ];
+
+/// Extensions allowed only under our own documentation, script or tool trees.
+/// CSV is our measurement tables, SVG our generated charts, Python our chart
+/// builder, and JS/HTML/CSS/Swift the monitor and macOS helpers. Binary images
+/// stay out.
+fn extension_allowed(path: &str, ext: &str) -> bool {
+    match ext {
+        "csv" => path.starts_with("docs/data/"),
+        "svg" => path.starts_with("docs/images/"),
+        "py" => path.starts_with("scripts/"),
+        "js" | "html" | "css" | "swift" => path.starts_with("tools/"),
+        _ => ALLOWED_EXTENSIONS.contains(&ext),
+    }
+}
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
     ".gitattributes",
@@ -148,10 +162,8 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-    let allowed = ALLOWED_NAMES.contains(&name)
-        || ext
-            .as_deref()
-            .is_some_and(|e| ALLOWED_EXTENSIONS.contains(&e));
+    let allowed =
+        ALLOWED_NAMES.contains(&name) || ext.as_deref().is_some_and(|e| extension_allowed(path, e));
     if !allowed {
         problems.push("file type not on the allowlist".to_owned());
     }
@@ -236,6 +248,46 @@ mod tests {
         assert!(check("crates/x/src/lib.rs", b"fn main() {}\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
+        assert!(
+            check("docs/data/stats.csv", b"metric,value\nfps,10.92\n").is_empty(),
+            "our own measurement table"
+        );
+        assert!(
+            check(
+                "docs/images/chart.svg",
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"
+            )
+            .is_empty(),
+            "our own generated chart"
+        );
+        assert!(
+            check("tools/monitor/dashboard.js", b"let x = 1;\n").is_empty(),
+            "our own monitor source"
+        );
+        assert!(
+            check("scripts/build-docs.py", b"print('ok')\n").is_empty(),
+            "our own chart builder"
+        );
+        assert!(
+            !check("docs/build.py", b"print('ok')\n").is_empty(),
+            "python only under scripts"
+        );
+        assert!(
+            !check("notes.csv", b"metric,value\nfps,10.92\n").is_empty(),
+            "csv only under docs/data"
+        );
+        assert!(
+            !check(
+                "docs/chart.svg",
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"
+            )
+            .is_empty(),
+            "svg only under docs/images"
+        );
+        assert!(
+            !check("scripts/helper.js", b"let x = 1;\n").is_empty(),
+            "tool scripts only under tools"
+        );
     }
 
     #[test]
@@ -248,6 +300,10 @@ mod tests {
         assert!(
             !check("data.bin", b"hello").is_empty(),
             "extension not allowed"
+        );
+        assert!(
+            !check("docs/images/photo.png", b"\x89PNG\r\n").is_empty(),
+            "binary images stay out"
         );
         assert!(
             !check("a.rs", &vec![b'a'; 600 * 1024]).is_empty(),

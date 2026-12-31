@@ -95,9 +95,14 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 }
 extern "system" fn release(this: This) -> u32 {
     let address = this as usize;
+    // Hold LIVE across the free so `fail_all` cannot dereference an address
+    // that this release frees concurrently.
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let key = fence(this).key;
     let left = object::release_boxed::<Fence>(this);
     if left == 0 {
-        LIVE.lock().unwrap_or_else(|e| e.into_inner()).retain(|&a| a != address);
+        live.retain(|&a| a != address);
+        sync::forget_fence(key);
     }
     left
 }
@@ -109,8 +114,10 @@ static LIVE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Marks every live fence failed and sets all events waiting on them. The
 /// completed values are not advanced: failure is never success.
 pub(crate) fn fail_all(reason: &str) {
-    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    for address in live {
+    // Keep LIVE locked while failing so no release can free an address under
+    // us. `fail_completion` never locks LIVE, so this order cannot deadlock.
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    for &address in live.iter() {
         fail_completion(address as This, reason);
     }
 }
@@ -167,6 +174,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             // Tests keep the old short timeout so the fence unit test stays fast.
             let limit = if cfg!(test) { 250 } else { cfg.hard_timeout_ms.max(1) };
             let mut next_log = cfg.soft_timeout_ms.max(1);
+            let mut next_eval = 1000u64;
             loop {
                 let current = fence.value.load(Ordering::Acquire);
                 if current >= value {
@@ -182,6 +190,11 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
                     return E_FAIL;
                 }
                 let elapsed = started.elapsed().as_millis() as u64;
+                if elapsed >= next_eval {
+                    next_eval = elapsed.saturating_add(1000);
+                    sync::tick();
+                    let _ = sync::tracker().evaluate_timeouts(&cfg);
+                }
                 if elapsed >= limit {
                     sync::note_wait_slow(key, value, elapsed);
                     tracing::warn!(value, elapsed, "blocking fence wait reached its bound");
@@ -214,6 +227,13 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         if fence.value.load(Ordering::Acquire) >= value {
             set_event(event as usize);
             return S_OK;
+        }
+        // Close the race with fail_completion: it marks the tracker failed,
+        // then clears waiters. Check failure after taking the waiters lock so
+        // a waiter cannot register after that clear and miss the wakeup.
+        if let Some(reason) = sync::fence_failure(key) {
+            tracing::warn!(value, reason = %reason, "fence event wait failed: fence was marked failed");
+            return E_FAIL;
         }
         if !waiters.iter().any(|&(wanted, ev)| wanted == value && ev == event as usize) {
             waiters.push((value, event as usize));
@@ -368,6 +388,28 @@ mod tests {
         // SAFETY: the fence's value.
         assert_eq!(unsafe { *(at as *const u64) }, 5);
         // SAFETY: ours.
+        unsafe { CloseHandle(event) };
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_fence_rejects_events_and_signals_without_advancing() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::CreateEventW;
+
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 2, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+        let wait = slot::<extern "system" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48);
+        let signal = slot::<extern "system" fn(This, u64) -> HRESULT>(f, 0x50);
+        fail_completion(f, "injected fence failure");
+        let got_wait = wait(f, 5, event);
+        assert_eq!(got_wait, E_FAIL, "event registration after failure is rejected, got {got_wait:#x}");
+        let got_signal = signal(f, 5);
+        assert_eq!(got_signal, E_FAIL, "signal after failure is rejected, got {got_signal:#x}");
+        assert_eq!(slot::<extern "system" fn(This) -> u64>(f, 0x40)(f), 2, "completion never advances on failure");
         unsafe { CloseHandle(event) };
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
     }

@@ -1,6 +1,6 @@
 suite,scope,passed,failed,ignored,notes
-sync::tests,Part 8,19,0,0,Deterministic tracker tests: lifecycle, cross-queue dependencies, fence signal/wait, duplicates, failed submission, unsignaled fence, cycle, timeout, resources, split order, device failure, shutdown, diagnostics and overhead
-fence::tests,Part 8,2,0,0,Virtual fence monotonic signal and bounded null-event wait
+sync::tests,Part 8,20,0,0,Deterministic tracker tests: lifecycle, cross-queue dependencies, fence signal/wait, duplicates, failed submission, unsignaled fence, cycle, queue/timeout including fence-waiter hard timeout, resources, split order, device failure, shutdown, diagnostics and overhead
+fence::tests,Part 8,3,0,0,Virtual fence monotonic signal, bounded null-event wait and failed-fence event/signal rejection
 queue::tests,Part 8,5,0,0,Queue helpers and sync registration
 queue::behind::tests,Part 8,4,0,0,Async lane waits, signals and failed/stalled queue gating
 submit::tests,Part 7-8,21,0,1,20 planner/policy unit tests + 1 device test; 1 ignored benchmark measure_submission_splitting

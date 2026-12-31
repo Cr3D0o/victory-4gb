@@ -196,6 +196,12 @@ Resources have tracker states `Allocated`, `Recorded`, `Queued`,
   (`CREATED`/`RECORDED`/`QUEUED`) has known ended ownership and can release.
 - Hard timeout marks GPU-owned submissions failed with unknown ownership, so
   their resources are abandoned, **not** released because a fence timed out.
+- A title queue wait on a fence that reaches the hard threshold fails the
+  fence (never advancing completion) and stalls that queue; host, copy and
+  blocking fence waits advance the monotonic clock with `sync::tick()` before
+  evaluating timeouts. Finished resource/fence bookkeeping is pruned at
+  bounded caps (4,096 resource records, 8,192 fence records); failed fences,
+  records with live holders and abandoned resources are kept.
 - Device loss (`device_lost`) is confirmed termination: it clears holders and
   marks remaining non-reclaimed resources `SafeToReclaim`, permitting release
   without a use-after-free assumption. It does not make the device available.
@@ -268,7 +274,7 @@ outcomes and snapshots. Implemented propagation:
 
 ## Deterministic tests
 
-`sync::tests` has 19 Wine-run unit tests (all simulated state-machine/backend
+`sync::tests` has 20 Wine-run unit tests (all simulated state-machine/backend
 behaviour, not real Metal hardware proof). Required table coverage:
 
 | Requirement | Test | Result |
@@ -292,11 +298,11 @@ diagnostic throttling and history bounds,
 `crash_snapshot_is_bounded_with_large_metal_description`,
 invalid transitions, progress timestamps and the overhead benchmark
 (`tracking_overhead_is_bounded_in_time_and_memory`). Existing suites
-(`fence::tests` 2, `queue::tests` 5, `queue::behind::tests` 4,
+(`fence::tests` 3, `queue::tests` 5, `queue::behind::tests` 4,
 `submit::tests` 21 passed/1 ignored, plus the host/memory/shadow/indirect
 suites listed in `docs/data/test_results.csv`) were rerun.
 
-**Simulated vs real.** The 19 tests use the in-process tracker, virtual
+**Simulated vs real.** The 20 tests use the in-process tracker, virtual
 fences and mocked failure data; they prove state transitions, monotonic
 signalling, propagation, bounds and timer logic. They do not prove Metal
 command-buffer recovery, real device reset (not implemented) or GTA VI world
@@ -313,7 +319,7 @@ fault injection.
   thresholds/errors and are throttled.
 - Measured in the unit test under Wine debug (not release): 20,000 tracked
   submissions (create, Recorded, Queued, submit-with-fence, signal, complete)
-  took **400.95 ms total, about 20.05 µs per submission** on the test machine
+  took **359.94 ms total, about 18.00 µs per submission** on the test machine
   (Apple M3 host, Wine 11.0, x86_64-pc-windows-gnullvm debug build). This is a
   bookkeeping measurement, not submission latency or a frame-rate result.
 - Bounded memory: live submissions are removed at terminal states; recent,
@@ -342,12 +348,12 @@ Command: `wine target/x86_64-pc-windows-gnullvm/release/victory.exe run
 with `VICTORY_SKIP_CPU_CHECK=1 VICTORY_LATE_WAIT=1 VICTORY_RELAY=1`. It stayed
 on the startup screen at 30.0 fps and 13 draws/frame with 0 dropped frames,
 26 cached shaders, 0 compile failures, 0 failed fences (last Part 7 diagnostic
-window: 124 requests, 154 parts, 0 failures, 124/124/0 fences), pressure
-ELEVATED (3 transitions), accounted host 837 MB (textures 797 MB, shadow
+window: 124 requests, 152 parts, 0 failures, 124/124/0 fences), pressure
+ELEVATED (3 transitions), accounted host 829 MB (textures 797 MB, shadow
 40 MB) and GPU 512 MB. No Metal error, `Unsignaled CrossQueueBarrier` or
 Elvora device-lost diagnostic appeared before the 180 s timeout. It did not
 reach Prestream, a scene change or a playable world. An earlier run of the
-same release before two final tracking-order fixes reached a low-draw loading
+same release before the final audit fixes reached a low-draw loading
 state under CRITICAL pressure and hit `MTL4CommandQueueErrorDomain`
 OutOfMemory at about 143 s, then exited code 1; it logged no
 `Unsignaled CrossQueueBarrier` and no Elvora device-lost diagnostic. This is
@@ -368,7 +374,15 @@ crash is caused by synchronisation or is resolved.
 - A live device with a genuinely hung (but not removed) fence keeps waiting
   with warnings after the hard threshold rather than aborting a legitimately
   long workload; device removal or fence failure is what ends the wait with
-  failure. Queue/dependency timeouts do hard-fail and stall affected work.
+  failure. Queue waiters and dependency timeouts do hard-fail and stall
+  affected work, and are evaluated from the host, copy and blocking-fence
+  wait loops (not from a separate background thread).
+- The memory manager's real eviction/allocation decisions still use the
+  Parts 4–7 policies; Part 8 tracks host-list resources, marks them
+  `Abandoned`/`SafeToReclaim` and refuses unsafe `reclaim_resource` calls,
+  but `mem.rs`/`shadow.rs`/`resource.rs` do not consult the tracker table
+  before evicting. This is bookkeeping plus safe ownership state, not a
+  replacement allocator.
 - The tracker stores resource identities and submission metadata only; actual
   GPU memory reclamation remains in the Part 4–7 memory manager. Copy-worker
   failure handling falls back to the ordinary list upload path and has no

@@ -153,19 +153,19 @@ passes) and returned to ELEVATED. Neither reached the world scene.
 
 `code_stats.csv` was counted from the v0.6.1 tree:
 11 workspace packages (9 library crates, the `victory` app and `xtask`),
-233 Rust files, 216,411 lines of Rust and 1,279 `#[test]` attributes.
-`victory-gpu` is the largest package (102 files, 119,807 lines, 599 test
+233 Rust files, 216,709 lines of Rust and 1,281 `#[test]` attributes.
+`victory-gpu` is the largest package (102 files, 120,105 lines, 601 test
 attributes), followed by `victory-shader` (44 files, 52,048 lines) and
 `victory-hle` (36 files, 23,978 lines).
 
 `test_results.csv` lists the Part 8 Wine suites run for this milestone:
-161 passed, 5 ignored and 0 failed across the listed suites. The ignored
+163 passed, 5 ignored and 0 failed across the listed suites. The ignored
 tests are the measurement tests (`submit::tests::measure_submission_splitting`,
 `mem::tests::measure_adaptive_memory`, `shadow::runs_of_equal_pages` and
 `shadow::measure_shadow_memory`) plus the pre-existing ignored
 `indirect::tests::host_list_budget_starts_empty_at_each_submission`. The
 `shadow::` suite was run with `--test-threads=1` because its global memory
-counters flake under parallel execution. `sync::tests` (19 tests) is
+counters flake under parallel execution. `sync::tests` (20 tests) is
 simulated tracker testing, not hardware fault injection. A full parallel
 library run also hit pre-existing failures in `descriptor::host::tests` (2),
 `pipeline::library` rejected-blob, `resource` depth-twin root signature and
@@ -173,7 +173,7 @@ library run also hit pre-existing failures in `descriptor::host::tests` (2),
 unrelated virtual-memory/watch tests; those modules are untouched by Part 8.
 Compilation and clippy for the `victory-gpu` library pass with 0 warnings.
 Part 8 tracking overhead in its Wine debug unit test: 20,000 submissions in
-400.95 ms (20.05 µs each, bookkeeping only).
+359.94 ms (18.00 µs each, bookkeeping only).
 
 Version history measured in this branch:
 
@@ -184,7 +184,7 @@ Version history measured in this branch:
 | v0.4.0 | Part 5 | Windowed shadow memory | demand-driven windows; 240 s run to scene change at end |
 | v0.5.0 | Part 6 | Adaptive memory management | 4 pressure states; 8/8 admissions in final run |
 | v0.6.0 | Part 7 | Adaptive Metal submission | 26,836 requests, 0 failed fences in final run |
-| v0.6.1 | Part 8 | GPU synchronisation and crash recovery | 19 sync tests; 161 relevant tests passed; 20.05 µs tracking cost |
+| v0.6.1 | Part 8 | GPU synchronisation and crash recovery | 20 sync tests; 163 relevant tests passed; 18.00 µs tracking cost |
 
 ## Measurement rules
 
@@ -204,7 +204,7 @@ Version history measured in this branch:
    Do not read either as proof of world loading.
 6. **Tests**: 2 pre-existing Wine descriptor failures (and 3 other pre-existing
    full-library Wine/D3DMetal failures) are kept visible and are not hidden
-   by the 161 passed count. `sync::tests` failures are simulated.
+   by the 163 passed count. `sync::tests` failures are simulated.
 
 ## Updating the data
 

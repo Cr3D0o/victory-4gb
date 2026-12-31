@@ -218,6 +218,15 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
         .map(|q| &q.0)
 }
 
+enum CopyFailure {
+    /// The copy never started, or device termination is confirmed: the jobs
+    /// can safely return to the ordinary list upload path.
+    Releasable(String),
+    /// The GPU may still own the recorded jobs. Retain everything and fail
+    /// cleanly instead of resetting an allocator or freeing live resources.
+    Unknown(String),
+}
+
 struct Worker {
     queue: ID3D12CommandQueue,
     allocator: ID3D12CommandAllocator,
@@ -276,62 +285,148 @@ impl Worker {
             }
             match self.copy(&jobs, value) {
                 Ok(()) => finish(jobs),
-                Err(why) => {
+                Err(CopyFailure::Releasable(why)) => {
                     tracing::warn!(error = %why, value, "uploads ahead did not complete; jobs are not marked done");
                     fail_jobs(jobs, &why);
+                }
+                Err(CopyFailure::Unknown(why)) => {
+                    // The GPU may still read or write these jobs. Do not reset
+                    // the allocator, release staging or reuse the list. Level 4:
+                    // flush diagnostics through the host and terminate cleanly.
+                    crate::host::fail(format_args!(
+                        "upload-ahead copy outcome is unknown after submit; refusing to reuse GPU-owned resources ({why})"
+                    ));
                 }
             }
         }
     }
 
-    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> Result<(), String> {
+    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> Result<(), CopyFailure> {
         let resources: Vec<sync::ResourceId> = jobs.iter().map(|job| job.copy.serial).collect();
-        let submission = sync::create_submission(self.sync_queue, &[], &resources).map_err(|e| e.to_string())?;
-        sync::transition(submission, SubmissionState::Recorded).map_err(|e| e.to_string())?;
-        sync::transition(submission, SubmissionState::Queued).map_err(|e| e.to_string())?;
+        let submission = sync::create_submission(self.sync_queue, &[], &resources)
+            .map_err(|e| CopyFailure::Releasable(format!("copy submission create failed: {e}")))?;
+        let fail_before_submit = |why: String| -> CopyFailure {
+            let _ = crate::sync::tracker().fail(
+                submission,
+                sync::Failure::submission(why.clone()),
+            );
+            CopyFailure::Releasable(why)
+        };
+        sync::transition(submission, SubmissionState::Recorded)
+            .map_err(|e| fail_before_submit(format!("copy Recorded failed: {e}")))?;
+        sync::transition(submission, SubmissionState::Queued)
+            .map_err(|e| fail_before_submit(format!("copy Queued failed: {e}")))?;
         for job in jobs {
             job.staging.refresh();
         }
-        let ran = (|| -> Result<(), String> {
-            // SAFETY: this worker's allocator and list, whose last submission
-            // has run; the jobs hold what the list names until after the wait.
-            unsafe {
-                self.allocator.Reset().map_err(|e| e.to_string())?;
-                self.list.Reset(&self.allocator, None).map_err(|e| e.to_string())?;
-                for job in jobs {
-                    job.record(&self.list);
+        let list: ID3D12CommandList = self.list.cast()
+            .map_err(|e| fail_before_submit(format!("copy list cast failed: {e}")))?;
+        // SAFETY: this worker's allocator and list, whose last submission has
+        // run; the jobs hold what the list names until after the wait.
+        unsafe {
+            if let Err(e) = self.allocator.Reset() {
+                return Err(fail_before_submit(format!("copy allocator reset failed: {e}")));
+            }
+            if let Err(e) = self.list.Reset(&self.allocator, None) {
+                return Err(fail_before_submit(format!("copy list reset failed: {e}")));
+            }
+            for job in jobs {
+                job.record(&self.list);
+            }
+            if let Err(e) = self.list.Close() {
+                return Err(fail_before_submit(format!("copy list close failed: {e}")));
+            }
+        }
+        // Record Submitted before ExecuteCommandLists: from this point on the
+        // GPU may own the recorded jobs and their resources.
+        if let Err(e) = crate::sync::tracker().submit_with_fence(submission, self.fence_key, value) {
+            return Err(fail_before_submit(format!("copy submit state failed: {e}")));
+        }
+        // SAFETY: the closed list is ours and the queue is free-threaded.
+        unsafe {
+            self.queue.ExecuteCommandLists(&[Some(list)]);
+        }
+        let fail_after_submit = |why: String| -> CopyFailure {
+            let _ = crate::sync::tracker().fail(
+                submission,
+                sync::Failure::submission(why.clone()),
+            );
+            let _ = crate::sync::tracker().fence_fail(
+                self.fence_key,
+                sync::Failure::submission(why.clone()),
+            );
+            if confirmed_device_end() {
+                CopyFailure::Releasable(why)
+            } else {
+                CopyFailure::Unknown(why)
+            }
+        };
+        if let Err(e) = unsafe { self.queue.Signal(&self.fence, value) } {
+            return Err(fail_after_submit(format!(
+                "copy-queue signal failed after execute: {e}"
+            )));
+        }
+        if let Err(e) = unsafe { self.fence.SetEventOnCompletion(value, self.event) } {
+            // The copy may have finished even though event registration failed.
+            if unsafe { self.fence.GetCompletedValue() } >= value {
+                let _ = sync::fence_signal(
+                    self.fence_key,
+                    value,
+                    Some(submission),
+                    Some(self.sync_queue),
+                );
+                if let Err(e) =
+                    crate::sync::transition(submission, SubmissionState::Completed)
+                {
+                    tracing::warn!(submission, error = %e, "completed copy state transition rejected");
                 }
-                self.list.Close().map_err(|e| e.to_string())?;
-                self.queue.ExecuteCommandLists(&[Some(self.list.cast().map_err(|e| e.to_string())?)]);
+                return Ok(());
             }
-            crate::sync::tracker()
-                .submit_with_fence(submission, self.fence_key, value)
-                .map_err(|e| e.to_string())?;
-            let signalled = unsafe { self.queue.Signal(&self.fence, value) }.map_err(|e| e.to_string());
-            if let Err(e) = signalled {
-                return Err(format!("copy-queue signal failed: {e}"));
-            }
-            unsafe {
-                self.fence
-                    .SetEventOnCompletion(value, self.event)
-                    .map_err(|e| e.to_string())?;
-            }
-            wait_copy_event(self.event, self.fence_key, value)?;
-            let _ = sync::fence_signal(self.fence_key, value, Some(submission), Some(self.sync_queue));
-            Ok(())
-        })();
-        match ran {
+            return Err(fail_after_submit(format!(
+                "copy completion event registration failed: {e}"
+            )));
+        }
+        match wait_copy_event(self.event, self.fence_key, value) {
             Ok(()) => {
-                crate::sync::transition(submission, SubmissionState::Completed).map_err(|e| e.to_string())?;
+                let _ = sync::fence_signal(
+                    self.fence_key,
+                    value,
+                    Some(submission),
+                    Some(self.sync_queue),
+                );
+                if let Err(e) =
+                    crate::sync::transition(submission, SubmissionState::Completed)
+                {
+                    tracing::warn!(submission, error = %e, "completed copy state transition rejected");
+                }
                 Ok(())
             }
             Err(why) => {
-                let _ = crate::sync::tracker().fail(submission, sync::Failure::submission(why.clone()));
-                let _ = crate::sync::tracker().fence_fail(self.fence_key, sync::Failure::submission(why.clone()));
-                Err(why)
+                // A concurrent completion still makes ownership known ended.
+                if unsafe { self.fence.GetCompletedValue() } >= value {
+                    let _ = sync::fence_signal(
+                        self.fence_key,
+                        value,
+                        Some(submission),
+                        Some(self.sync_queue),
+                    );
+                    let _ = crate::sync::transition(submission, SubmissionState::Completed);
+                    return Ok(());
+                }
+                Err(fail_after_submit(why))
             }
         }
     }
+}
+
+/// Whether device termination is confirmed, so GPU ownership of a failed
+/// copy has ended. A live device is never assumed to have ended ownership.
+fn confirmed_device_end() -> bool {
+    if let Some(reason) = crate::host::device_failure_reason() {
+        let _ = sync::device_lost(&reason);
+        return true;
+    }
+    sync::device_is_lost()
 }
 
 /// Waits for a copy batch with bounded slices, checking fence failure and
@@ -341,6 +436,7 @@ fn wait_copy_event(event: HANDLE, fence_key: FenceKey, value: u64) -> Result<(),
     let cfg = sync::config();
     let started = std::time::Instant::now();
     let mut next_note = cfg.soft_timeout_ms.max(1);
+    let mut next_eval = 1000u64;
     loop {
         if let Some(reason) = sync::fence_failure(fence_key) {
             return Err(format!("copy fence failed: {reason}"));
@@ -361,6 +457,11 @@ fn wait_copy_event(event: HANDLE, fence_key: FenceKey, value: u64) -> Result<(),
             return Err(format!("copy event wait failed ({})", code.0));
         }
         let elapsed = started.elapsed().as_millis() as u64;
+        if elapsed >= next_eval {
+            next_eval = elapsed.saturating_add(1000);
+            sync::tick();
+            let _ = sync::tracker().evaluate_timeouts(&cfg);
+        }
         if elapsed >= next_note {
             next_note = elapsed.saturating_add(cfg.soft_timeout_ms.max(1));
             sync::note_wait_slow(fence_key, value, elapsed);

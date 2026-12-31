@@ -764,10 +764,17 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's queue Signal");
+    // A failed fence must reject even a deferred/held/late signal: accepting
+    // it as S_OK would hide the failure from the title.
+    let fence_key = crate::fence::key_of(fence);
+    if crate::sync::fence_failure(fence_key).is_some() {
+        tracing::warn!(value, "queue signal rejected: fence was marked failed");
+        return E_FAIL;
+    }
     #[cfg(windows)]
     if !this.is_null() {
         let qid = addr_of(this);
-        crate::sync::note_fence_producer(crate::fence::key_of(fence), qid, value, None);
+        crate::sync::note_fence_producer(fence_key, qid, value, None);
     }
     #[cfg(windows)]
     if behind::on() && !this.is_null() {

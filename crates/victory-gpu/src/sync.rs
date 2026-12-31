@@ -547,6 +547,7 @@ pub struct TimeoutReport {
     pub timed_out: Vec<SubmissionId>,
     pub failed_dependents: Vec<SubmissionId>,
     pub stalled_queues: Vec<QueueId>,
+    pub failed_fences: Vec<FenceKey>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -800,7 +801,11 @@ impl Tracker {
     ) -> Result<SubmissionId, CreateError> {
         let mut inner = self.lock();
         let now = inner.now_ms;
-        inner.create(queue, deps, resources, now)
+        let result = inner.create(queue, deps, resources, now);
+        if result.is_ok() {
+            inner.prune_tables();
+        }
+        result
     }
 
     /// Add a dependency to a live consumer. Checks missing producers and
@@ -1035,9 +1040,22 @@ impl Tracker {
         let mut inner = self.lock();
         let now = inner.now_ms;
         let result = inner.fence_signal(fence, value, producer, producer_queue, now);
+        inner.prune_tables();
         drop(inner);
         self.moved.notify_all();
         result
+    }
+
+    /// Drop a released fence object's record; unique keys are never reused.
+    pub fn forget_fence(&self, fence: FenceKey) {
+        let mut inner = self.lock();
+        if inner
+            .fences
+            .get(&fence)
+            .is_some_and(|r| r.waiters.is_empty())
+        {
+            inner.fences.remove(&fence);
+        }
     }
 
     pub fn fence_wait(
@@ -1206,6 +1224,50 @@ impl Tracker {
                 &mut rr,
             );
             inner.stall_queue(queue, reason, now, &mut rr);
+            for failed in rr.failed {
+                if !report.failed_dependents.contains(&failed) {
+                    report.failed_dependents.push(failed);
+                }
+            }
+            for stalled in rr.stalled_queues {
+                if !report.stalled_queues.contains(&stalled) {
+                    report.stalled_queues.push(stalled);
+                }
+            }
+        }
+        // Title queue waits register on fence waiters without a submission of
+        // their own. A waiter on a live fence that passes the hard threshold
+        // is a stalled queue: fail the fence (never mark it completed) and
+        // propagate to that queue's waiting work.
+        let hard = config.hard_timeout_ms.max(1);
+        let mut timed_out_fences: Vec<(FenceKey, QueueId, u64, u64)> = Vec::new();
+        for (&fence, rec) in &inner.fences {
+            if rec.failed.is_some() {
+                continue;
+            }
+            let mut worst: Option<(QueueId, u64, u64)> = None;
+            for w in &rec.waiters {
+                if w.expected > rec.completed
+                    && let Some(queue) = w.queue
+                {
+                    let waited = now.saturating_sub(w.since_ms);
+                    if waited >= hard && worst.is_none_or(|(_, _, previous)| waited > previous) {
+                        worst = Some((queue, waited, w.expected));
+                    }
+                }
+            }
+            if let Some((queue, waited, expected)) = worst {
+                timed_out_fences.push((fence, queue, waited, expected));
+            }
+        }
+        for (fence, queue, waited, expected) in timed_out_fences {
+            let reason = format!(
+                "queue {queue} waited {waited} ms on fence {:#x}@{expected} (hard {hard} ms)",
+                fence.0
+            );
+            let mut rr = RecoveryReport::default();
+            inner.fail_fence(fence, Failure::queue_stalled(queue, reason), now, &mut rr);
+            report.failed_fences.push(fence);
             for failed in rr.failed {
                 if !report.failed_dependents.contains(&failed) {
                     report.failed_dependents.push(failed);
@@ -2525,9 +2587,10 @@ impl Inner {
         now: u64,
         report: &mut RecoveryReport,
     ) {
-        let Some(rec) = self.fences.get_mut(&fence) else {
-            return;
-        };
+        // A fence can fail before anyone waits or signals it (for example a
+        // device failure or a failed copy worker). Create its record so a
+        // later wait observes the failure instead of registering forever.
+        let rec = self.fences.entry(fence).or_default();
         if rec.failed.is_some() {
             return;
         }
@@ -2813,6 +2876,49 @@ impl Inner {
             }
         }
         SignalOutcome::Advanced { previous, value }
+    }
+
+    /// Keep metadata bounded during long runs. Records with live holders,
+    /// abandoned resources or failed fences stay; only finished bookkeeping
+    /// is evicted, oldest first (BTreeMap key order).
+    fn prune_tables(&mut self) {
+        const MAX_RESOURCES: usize = 4096;
+        const MAX_FENCES: usize = 8192;
+        if self.resources.len() > MAX_RESOURCES {
+            let excess = self.resources.len() - MAX_RESOURCES;
+            let removable: Vec<ResourceId> = self
+                .resources
+                .iter()
+                .filter(|(_, r)| {
+                    r.holders.is_empty()
+                        && !r.abandoned
+                        && matches!(
+                            r.state,
+                            ResourceState::SafeToReclaim
+                                | ResourceState::Reclaimed
+                                | ResourceState::Allocated
+                        )
+                })
+                .map(|(id, _)| *id)
+                .take(excess)
+                .collect();
+            for id in removable {
+                self.resources.remove(&id);
+            }
+        }
+        if self.fences.len() > MAX_FENCES {
+            let excess = self.fences.len() - MAX_FENCES;
+            let removable: Vec<FenceKey> = self
+                .fences
+                .iter()
+                .filter(|(_, r)| r.waiters.is_empty() && r.failed.is_none())
+                .map(|(id, _)| *id)
+                .take(excess)
+                .collect();
+            for key in removable {
+                self.fences.remove(&key);
+            }
+        }
     }
 
     fn fence_wait(
@@ -3267,6 +3373,32 @@ mod tests {
     }
 
     #[test]
+    fn fence_waiter_hard_timeout_stalls_queue_without_completing_fence() {
+        let t = tracker();
+        let q = t.register_queue(QueueKind::Copy);
+        let f = FenceKey(0x8f);
+        assert_eq!(t.fence_wait(f, 7, Some(q), None), WaitOutcome::Pending);
+        t.advance(150);
+        let soft = t.evaluate_timeouts(&config());
+        assert!(soft.stalled_queues.is_empty());
+        assert!(!t.queue_stalled(q));
+        t.advance(450);
+        let hard = t.evaluate_timeouts(&config());
+        assert!(hard.stalled_queues.contains(&q), "report: {hard:?}");
+        assert!(hard.failed_fences.contains(&f), "report: {hard:?}");
+        assert!(t.queue_stalled(q));
+        assert_eq!(t.fence_completed(f), 0, "failure never advances completion");
+        assert!(matches!(
+            t.wait_for_fence(f, 7, 10),
+            WaitBlocking::Failed(_)
+        ));
+        assert!(matches!(
+            t.fence_wait(f, 7, None, None),
+            WaitOutcome::Failed(_)
+        ));
+    }
+
+    #[test]
     fn execution_only_slow_work_is_not_force_failed_by_timeout() {
         let t = tracker();
         let q = t.register_queue(QueueKind::Direct);
@@ -3603,6 +3735,10 @@ pub(crate) fn tracker() -> &'static Tracker {
 pub(crate) fn tick() -> u64 {
     let now = monotonic_ms();
     tracker().advance(now)
+}
+
+pub(crate) fn forget_fence(fence: FenceKey) {
+    tracker().forget_fence(fence);
 }
 
 pub(crate) fn config() -> SyncConfig {

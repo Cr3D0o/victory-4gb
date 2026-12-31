@@ -647,12 +647,12 @@ work, live submissions, unresolved fences with expected/observed values,
 cross-queue edges, recovery history, Metal error fields (when supplied) and
 memory pressure. Details and limits: [`GPU_SYNCHRONISATION.md`](GPU_SYNCHRONISATION.md).
 
-`sync::tests` adds 19 deterministic Wine tests for normal/multiple queues,
+`sync::tests` adds 20 deterministic Wine tests for normal/multiple queues,
 cross-queue dependencies, fence signal/wait and duplicate/stale values, failed
 submission propagation, unsignaled fences, cycles, queue timeout, resource
 lifetime, split ordering, device failure, shutdown, diagnostics, snapshot
-bound and overhead (20,000 tracked submissions in 400.95 ms, 20.05 µs each in
-a Wine debug build; bookkeeping only). Relevant suites total 161 passed, 5
+bound and overhead (20,000 tracked submissions in 359.94 ms, 18.00 µs each in
+a Wine debug build; bookkeeping only). Relevant suites total 163 passed, 5
 ignored, 0 failed. These tests simulate failures; no real Metal error
 injection is available. The earlier saved GTA VI crash was Metal queue
 OutOfMemory followed by 0xc0000005 under memory exhaustion; no saved log or
@@ -662,9 +662,9 @@ to fix that crash or world loading.
 Part 8 direct launch (final build, Wine D3DMetal, 180 s): stayed on the
 startup screen at 30.0 fps, 13 draws/frame, 0 dropped frames, 26 cached
 shaders, 0 compile failures, 0 failed fences (last window 124 requests, 154
-parts, 124/124/0 fences), ELEVATED pressure, host 837 MB, GPU 512 MB; no
+parts, 124/124/0 fences), ELEVATED pressure, host 829 MB, GPU 512 MB; no
 Metal error before timeout and no Prestream, scene change or playable world.
-An earlier run before two final tracking-order fixes reached a low-draw
+An earlier run before the final audit fixes reached a low-draw
 loading state under CRITICAL pressure, hit Metal queue OutOfMemory at about
 143 s and exited code 1; it logged no `Unsignaled CrossQueueBarrier` and no
 Elvora device-lost diagnostic. That Metal OOM is not delivered through

@@ -63,24 +63,50 @@ changes. Parts 9–10 are not included.
   crash diagnostics, deterministic tests, measured tracking overhead, GTA VI
   status and known limits.
 
+### Audit follow-up fixes
+
+- `fail_fence` now creates a fence record if the fence had not yet been waited
+  on or signalled, so device/copy failures that happen first are observed by
+  later waits and signals instead of being dropped.
+- Event registration (`SetEventOnCompletion`) rechecks fence failure after
+  taking the fence waiter lock, closing the race where a failure cleared
+  waiters and a new waiter registered afterwards and never woke.
+- Host, copy-worker and blocking fence waits now call `sync::tick()` before
+  `evaluate_timeouts`; fence waiters without their own submission are checked
+  at the hard threshold and fail the fence/stall their queue without
+  advancing completion. New test:
+  `fence_waiter_hard_timeout_stalls_queue_without_completing_fence`.
+- `Queue::Signal` rejects an already-failed fence with `E_FAIL` before
+  deferring to held/behind/late paths. New fence test:
+  `failed_fence_rejects_events_and_signals_without_advancing`.
+- `fence::LIVE` is held across release/free and `fail_all`, so a concurrent
+  fence release cannot free an address while `fail_all` dereferences it.
+  Released fence records are forgotten; finished resource and fence records
+  are pruned at bounded caps (4,096 resources, 8,192 fences).
+- Upload-ahead copy failures distinguish pre-submit errors (return jobs to
+  the list upload path) from post-submit errors where GPU ownership may still
+  exist. In the unknown-ownership case the worker does not reset its
+  allocator, free staging or reuse its list; it fails the submission/fence
+  and uses the Level 4 host failure path to flush diagnostics and terminate.
+
 ### Tests
 
-- New `sync::tests` suite: 19 deterministic tests covering normal and multiple
+- New `sync::tests` suite: 20 deterministic tests covering normal and multiple
   queues, cross-queue dependencies, fence signal/wait and duplicate/stale
   values, failed submission propagation, unsignaled fence detection, cycles
   and missing producers, soft/hard queue timeout, resource lifetime,
   split-submission ordering, device-failure simulation, runtime shutdown,
   execution-only slow work, diagnostic throttling, bounded snapshot,
   invalid transitions, progress timestamps and a 20,000-submission overhead
-  check. Under Wine debug the overhead test measured 400.95 ms total
-  (20.05 µs/submission); this is bookkeeping cost, not a frame-rate result.
-- Rerun under Wine: `sync::tests` 19, `fence::tests` 2, `queue::tests` 5,
+  check. Under Wine debug the overhead test measured 359.94 ms total
+  (18.00 µs/submission); this is bookkeeping cost, not a frame-rate result.
+- Rerun under Wine: `sync::tests` 20, `fence::tests` 3, `queue::tests` 5,
   `queue::behind::tests` 4, `submit::tests` 21 passed/1 ignored,
   `host::submit_tests` 7, `host::late_tests` 4, `host::relay_tests` 4,
   `host::tests` (descriptor skipped) 13, `mem::tests` 16 passed/1 ignored,
   `indirect::tests::host_*` 9 passed/1 pre-existing ignored, `list::tests` 2,
   `shadow::` 55 passed/2 ignored with `--test-threads=1` (its global memory
-  counters flake in parallel). Listed suites total **161 passed, 5 ignored, 0
+  counters flake in parallel). Listed suites total **163 passed, 5 ignored, 0
   failed**. A full parallel library run additionally hit pre-existing
   Wine/D3DMetal failures (2 `descriptor::host::tests`, `pipeline::library`
   rejected-blob, `resource` depth-twin root signature,
@@ -106,11 +132,11 @@ changes. Parts 9–10 are not included.
   earlier saved crash was Metal queue OutOfMemory followed by `0xc0000005`.
 - GTA VI direct launch of the final build (Wine D3DMetal, 180 s): stayed on
   the startup screen at 30.0 fps, 13 draws/frame, 0 dropped frames, 0
-  failed fences (last window 124 requests, 154 parts, 0 failures,
+  failed fences (last window 124 requests, 152 parts, 0 failures,
   124/124/0 fences), 26 cached shaders, 0 compile failures, ELEVATED
-  pressure, host 837 MB, GPU 512 MB, no Metal errors before timeout; no
-  Prestream, scene change or playable world. An earlier run before two final
-  tracking-order fixes reached a low-draw loading state under CRITICAL
+  pressure, host 829 MB, GPU 512 MB, no Metal errors before timeout; no
+  Prestream, scene change or playable world. An earlier run before the final
+  audit fixes reached a low-draw loading state under CRITICAL
   pressure, hit Metal `MTL4CommandQueueErrorDomain` OutOfMemory at about
   143 s and exited code 1; no `Unsignaled CrossQueueBarrier` or Elvora
   device-lost diagnostic was logged. That Metal OOM is not delivered through

@@ -1063,6 +1063,9 @@ fn wait_host_event(
         let elapsed = started.elapsed().as_millis() as u64;
         if elapsed >= next_eval {
             next_eval = elapsed.saturating_add(1000);
+            // Advance the tracker's monotonic clock before evaluating;
+            // calling evaluate_timeouts directly would use a stale clock.
+            crate::sync::tick();
             let _ = crate::sync::tracker().evaluate_timeouts(&cfg);
         }
         if elapsed >= next_note {

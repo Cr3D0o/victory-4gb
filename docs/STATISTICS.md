@@ -22,7 +22,7 @@ Read the caveats before quoting a number.
 | [`gta-vi-dashboard.svg`](images/gta-vi-dashboard.svg) | Final 240 s GTA VI Wine run: 222 logged windows over 228 s at real elapsed time, memory accounting and part-size estimate vs active cap | `gta_vi_part7_windows.csv`, `gta_vi_part7_memory.csv` |
 | [`codebase-dashboard.svg`](images/codebase-dashboard.svg) | Rust lines by package and Part 8 verified test suites | `code_stats.csv`, `test_results.csv`, `project_stats.json` |
 | [`roadmap.svg`](images/roadmap.svg) | Versions v0.2.1 to v0.6.1 (Parts 3–8) and their headline changes | `CHANGELOG.md`, `docs/architecture.md` |
-| `badge-version.svg`, `badge-target.svg`, `badge-license.svg`, `badge-platform.svg`, `badge-tests.svg` | Small README badges generated from repository facts | `project_stats.json`, `LICENSE` |
+| `badge-version.svg`, `badge-target.svg`, `badge-license.svg`, `badge-platform.svg`, `badge-tests.svg`, `badge-source.svg` | Small README badges generated from repository facts | `project_stats.json`, `LICENSE` |
 
 ## Data files
 
@@ -206,6 +206,14 @@ Version history measured in this branch:
    full-library Wine/D3DMetal failures) are kept visible and are not hidden
    by the 163 passed count. `sync::tests` failures are simulated.
 
+## Codebase and verification
+
+![Repository at a glance: Rust lines by crate and Part 8 test suites](images/codebase-dashboard.svg)
+
+Measured from the v0.6.1 tree with the docs refresh: 11 workspace packages (9 library crates, the `victory` app and `xtask`), 233 Rust files, 216,709 lines of Rust and 1,281 `#[test]` attributes. `victory-gpu` is the largest package (102 files, 120,105 lines, 601 test attributes), followed by `victory-shader` (44 files, 52,048 lines) and `victory-hle` (36 files, 23,978 lines). Full counts: [`code_stats.csv`](data/code_stats.csv).
+
+Part 8 verification under Wine (`test_results.csv`): **163 passed, 5 ignored, 0 failed** across the listed suites: `sync::tests` 20, `fence::tests` 3, `queue::tests` 5, `queue::behind::tests` 4, `submit::tests` 21/1 ignored, `host::submit_tests` 7, `host::late_tests` 4, `host::relay_tests` 4, `host::tests` 13 with descriptor tests skipped, `mem::tests` 16/1 ignored, `indirect::tests::host_*` 9/1 pre-existing ignored, `list::tests` 2, `shadow::` 55/2 ignored with `--test-threads=1`. Library compilation and clippy pass with 0 warnings. The full parallel library run additionally hit pre-existing Wine/D3DMetal failures in `descriptor::host::tests` (2), `pipeline::library` rejected-blob, `resource` depth-twin root signature and `root::tests::malformed_blobs_are_rejected_by_the_host`; those modules are untouched by Part 8 and reproduce individually. It also stalled in unrelated virtual-memory/watch tests; those pass individually. `sync::tests` uses simulated queues/fences/failures, not hardware fault injection.
+
 ## Updating the data
 
 When a new measurement lands, update the matching CSV/JSON in `docs/data/`,
@@ -220,7 +228,7 @@ cargo xtask policy
 ```
 
 All three must pass before a commit. `scripts/build-docs.py` uses only the
-Python 3 standard library and writes 12 SVG files. The policy accepts CSV
+Python 3 standard library and writes 13 SVG files. The policy accepts CSV
 only under `docs/data/`, SVG only under `docs/images/`, Python only under
 `scripts/`, and JS/HTML/CSS/Swift helpers only under `tools/`; binary images
 stay forbidden. Estimated payloads must stay labelled as estimates, separate

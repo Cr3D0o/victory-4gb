@@ -142,6 +142,16 @@ changes. Parts 9–10 are not included.
   device-lost diagnostic was logged. That Metal OOM is not delivered through
   D3D12 and remains unfixed.
 
+### Documentation
+
+- Redesigned the GitHub landing page: centered banner and badge row, current
+  status table, feature map, performance snapshot, short quick start and a
+  documentation table. Long benchmark history, build details and credits moved
+  without loss into `docs/PERFORMANCE.md`, `docs/BUILDING.md` and
+  `docs/CREDITS.md`; added `docs/README.md` as the documentation hub and a
+  source-only badge. Regenerated the SVG banner and statistics charts
+  (`python3 scripts/build-docs.py`); docs pages 14, SVG images 13.
+
 ## [0.6.0] — 2026-12-30 — Part 7: Metal Command Submission Optimisation
 
 Version 0.5.0 is the previous tag; this tree has no v0.6.x tag or release, so

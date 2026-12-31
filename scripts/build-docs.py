@@ -3,6 +3,7 @@ from xml.sax.saxutils import escape
 ROOT=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(ROOT)
 PS=json.load(open('docs/data/project_stats.json'))
+PART=str(PS['latest_part'])
 OUT='docs/images'
 os.makedirs(OUT, exist_ok=True)
 FONT="ui-sans-serif,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif"
@@ -48,6 +49,7 @@ badge(f'{OUT}/badge-target.svg','target','20 FPS','#b45309')
 badge(f'{OUT}/badge-license.svg','license','GPL-3.0-or-later','#047857')
 badge(f'{OUT}/badge-platform.svg','platform','Windows x64 · D3D12','#475569')
 badge(f'{OUT}/badge-tests.svg','Part 8 suites',f"{PS['part7_tests_passed']} passed",'#047857')
+badge(f'{OUT}/badge-source.svg','source','bring your own game files','#7c3aed')
 
 # ---------------- banner ----------------
 W,H=1200,330
@@ -63,26 +65,26 @@ for gx in range(0,1200,60):
     s+=line(gx,0,gx,H,'#ffffff',0.4,extra='opacity="0.035"')
 for gy in range(0,H,60):
     s+=line(0,gy,W,gy,'#ffffff',0.4,extra='opacity="0.035"')
-s+=rect(40,32,244,26,'#0e2a3e',13,stroke='#1d4ed8',sw=1)
-s+=txt(58,49,'ELVORA MILESTONE  ·  PART 8',11,CYAN,'700')
-s+=txt(40,109,'VIctory 4 GB',60,TEXT,'800')
-s+=txt(42,139,'An Xbox Series title on Windows x64',18,'#cbd5e1','500')
+s+=rect(40,32,246,26,'#0e2a3e',13,stroke='#1d4ed8',sw=1)
+s+=txt(58,49,f"ELVORA  ·  PART {PART}  ·  v{PS['version']}",11,CYAN,'700')
+s+=f'<text x="40" y="109" font-family="{FONT}" font-size="60" font-weight="800" fill="{TEXT}">VIctory <tspan fill="{CYAN}">4 GB</tspan></text>'
+s+=txt(42,139,'An Xbox Series title on Windows x64 · made for 4 GB laptops',17,'#cbd5e1','500')
 s+=txt(42,168,'Direct3D 12  ·  Rust  ·  Wine / VIctory / vkd3d / Metal',13.5,MUTED)
-s+=txt(42,208,'Open measurements. Adaptive memory. Synchronisation and crash recovery.',13.5,'#7dd3fc','500')
-s+=txt(42,236,'Your own game files required. No affiliation with the developer or publisher.',11.5,MUTED)
+s+=txt(42,208,'Open measurements. Adaptive memory. Safe GPU submission and recovery.',13.5,'#7dd3fc','500')
+s+=txt(42,236,'Source only · bring your own game files · no publisher affiliation',11.5,MUTED)
 # pills
 pill_y=268
-pills_b=[(f"{PS['rust_lines']:,} Rust lines",'#1d4ed8'),(f"{PS['workspace_packages']} Rust packages",'#0f766e'),(f"{PS['part7_tests_passed']} checks passed",'#047857'),('Real hardware','#6d28d9')]
+pills_b=[(f"{PS['rust_lines']:,} Rust lines",'#1d4ed8'),(f"{PS['workspace_packages']} Rust packages",'#0f766e'),(f"{PS['part7_tests_passed']} checks passed",'#047857'),('Source only · BYO files','#6d28d9')]
 for i,(lab,col) in enumerate(pills_b):
     x=42+i*154
     s+=rect(x,pill_y,146,26,'#0f1f33',13,stroke='#29415e',sw=1)
     s+=txt(x+73,pill_y+17,lab,9.8,'#dbeafe','600','middle')
 # stat cards
 cards=[
- (f"{PS['target_fps']} FPS",'performance target',AMBER),
- (f"{PS['rtx3050_route_fps']:.2f} / {PS['rtx3050_boat_fps']:.2f}",'RTX 3050 route / boat FPS',CYAN),
- (f"{PS['part7_gta_final_requests']:,} / {PS['part7_gta_final_failures']}",'final run requests / failures',GREEN),
- (f"v{PS['version']}",'Part 8 sync & recovery',PURPLE),
+ (f"{PS['target_fps']} FPS",'performance target · not reached',AMBER),
+ (f"{PS['rtx3050_route_fps']:.2f} / {PS['rtx3050_boat_fps']:.2f}",'RTX 3050 · route / boat FPS',CYAN),
+ (f"{PS['part7_gta_final_requests']:,} / {PS['part7_gta_final_failures']}",'Part 7 GTA VI · requests / failures',GREEN),
+ (f"v{PS['version']}",f'Part {PART} · sync & crash recovery',PURPLE),
 ]
 for i,(val,lab,col) in enumerate(cards):
     x=690+(i%2)*238; y=44+(i//2)*122; w=220; h=104
@@ -395,7 +397,7 @@ tp=sum(int(r['passed']) for r in tests); ti=sum(int(r['ignored']) for r in tests
 csv_count=len(glob.glob('docs/data/*.csv')); json_count=len(glob.glob('docs/data/*.json')); ds_count=csv_count+json_count
 W,H=1200,660
 s=begin(W,H,'Repository at a glance: code and test statistics')
-s+=header('Repository at a glance — code and verification data',f"Measured from the v{PS['version']} docs-refresh tree: {PS['workspace_packages']} workspace packages ({PS['library_crates']} library crates + victory app + xtask), {PS['rust_files']} Rust files, {PS['rust_lines']:,} lines of Rust and {PS['test_attributes']:,} #[test] attributes.")
+s+=header('Repository at a glance — code and verification data',f"v{PS['version']} tree · {PS['workspace_packages']} packages · {PS['rust_files']} Rust files · {PS['rust_lines']:,} lines · {PS['test_attributes']:,} tests")
 # left code bars
 x,y,w,h=40,112,600,470
 s+=box(x,y,w,h)
